@@ -1,0 +1,861 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import ImageIO
+import UniformTypeIdentifiers
+import WorkKeyingCore
+
+// MARK: - NSPasteboard アダプタ
+
+/// 取得した時点の世代に結び付いた NSPasteboardItem（世代が変わると中身は読めなくなる）。
+final class SystemPasteboardItem: PasteboardItemAccess {
+    private let item: NSPasteboardItem
+    init(_ item: NSPasteboardItem) { self.item = item }
+    var types: [String] { item.types.map(\.rawValue) }
+    func data(forType type: String) -> Data? { item.data(forType: NSPasteboard.PasteboardType(type)) }
+    func string(forType type: String) -> String? { item.string(forType: NSPasteboard.PasteboardType(type)) }
+}
+
+/// NSPasteboard.general の Core 用アダプタ。メインスレッドからだけ使う。
+final class SystemPasteboard: PasteboardAccess, @unchecked Sendable {
+    static let shared = SystemPasteboard()
+    private let pb = NSPasteboard.general
+
+    var changeCount: Int { pb.changeCount }
+
+    func currentItems() -> [PasteboardItemAccess] {
+        (pb.pasteboardItems ?? []).map(SystemPasteboardItem.init)
+    }
+
+    func replace(with items: [[String: Data]], ifChangeCount expected: Int) -> ReplaceResult {
+        // 項目を先に用意し、消去の直前に基準の世代を確かめる（その間の新しいコピーを消さない）
+        let objects: [NSPasteboardItem] = items.map { dict in
+            let it = NSPasteboardItem()
+            for (t, d) in dict { it.setData(d, forType: NSPasteboard.PasteboardType(t)) }
+            return it
+        }
+        guard pb.changeCount == expected else { return .changed }
+        // 全消去で得た世代が自分の世代（書き込み後に別のコピーが来ても、そちらの世代を自分のものとして返さない）
+        let gen = pb.clearContents()
+        guard objects.isEmpty || pb.writeObjects(objects) else { return .failed }
+        return .written(changeCount: gen)
+    }
+}
+
+// MARK: - クリップボード監視
+
+/// changeCount をポーリングし、Core の ClipboardCapture（同一世代・除外判定先行）で取り込む。
+/// 画像の変換・ハッシュ・保存はバックグラウンドの直列キューで行い、待ちの合計量に上限を設ける。
+@MainActor
+final class ClipboardMonitor {
+    private let model: AppModel
+    private let pb = SystemPasteboard.shared
+    private var timer: Timer?
+    private var lastChangeCount: Int
+    private var recentApps = RecentAppTracker(window: 1.5)
+    private var lastFront: String?
+    private var ingest = ImageIngestQueue()
+    private let imageQueue = DispatchQueue(label: "work-keying.images", qos: .utility)
+    /// 世代ごとの機密判定。監視・プレビュー・スニペットのコピーで共有する（一度機密なら時間で許可に戻さない）。
+    let ledger = ProtectionLedger()
+
+    init(model: AppModel) {
+        self.model = model
+        lastChangeCount = pb.changeCount
+    }
+
+    func start() {
+        lastFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        // 起動時に既にあるコピーは履歴に入れないが、機密判定だけは本文を読まずに記録しておく
+        // （後でプレビュー・スニペットが使うときに、手掛かりの期限切れで許可へ変わらないように）
+        ClipboardJudgement.prime(pb, hints: currentHints(), excluded: Set(model.settings.excludedBundleIDs), ledger: ledger)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let bundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // 前のアプリを「直前の前面アプリ」に入れてから、前のアプリ時代のコピーを取り込む
+                self.recentApps.didResignFront(self.lastFront, at: ProcessInfo.processInfo.systemUptime)
+                self.lastFront = bundleID
+                self.poll()
+            }
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        timer?.tolerance = 0.05
+    }
+
+    /// 履歴・スニペット・プレビューで共通に使う出所の手掛かり（読み取る時点の前面アプリ＋直前の前面アプリ）。
+    /// パネルは前面アプリを切り替えないので、パネル表示中も前面アプリはコピー先のアプリのまま。
+    func currentHints() -> SourceHints {
+        SourceHints(frontmost: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                    recent: recentApps.recent(now: ProcessInfo.processInfo.systemUptime))
+    }
+
+    /// スニペットのプレビュー用。監視・コピーと同じ手掛かりと共有の機密判定で読む。
+    func clipboardTextState() -> ClipboardTextState {
+        ClipboardPreview.textState(pb, hints: currentHints(), excluded: Set(model.settings.excludedBundleIDs), ledger: ledger)
+    }
+
+    /// 自分のコピーだと確定した世代だけを読み飛ばす（それより新しい別アプリのコピーは取り込む）。
+    /// 印（内部識別子）でも除外されるので、これは読み取りを省くためだけのもの。
+    func skipOwnChange(_ gen: Int) {
+        if lastChangeCount < gen { lastChangeCount = gen }
+    }
+
+    /// 処理中の画像の結果を捨てる（履歴の消去・画像保存 OFF・除外設定の変更時）。
+    func invalidatePendingImages() { ingest.invalidate() }
+
+    func poll() {
+        let settings = model.settings
+        let outcome = ClipboardCapture.capture(
+            from: pb,
+            lastChangeCount: lastChangeCount,
+            hints: currentHints(),
+            options: CaptureOptions(excludedBundleIDs: Set(settings.excludedBundleIDs),
+                                    saveImages: model.canCaptureImages),
+            ledger: ledger
+        )
+        if let settled = outcome.settledChangeCount { lastChangeCount = settled }
+        guard case .captured(_, let payload, let source) = outcome else { return }
+        let capturedAt = Date() // 並び順はコピーした時刻で決める（変換が終わった時刻ではない）
+        switch payload {
+        case .text(let s):
+            if let item = ClipboardItem.fromText(s, sourceBundleID: source, now: capturedAt) { model.addToHistory(item) }
+        case .image(let data, let isPNG):
+            guard let ticket = ingest.admit(bytes: data.count) else { return } // 待ちが多すぎる
+            let persister = model.historyPersister
+            let job = ImageJob(data: data, isPNG: isPNG, store: model.store, persister: persister, source: source, capturedAt: capturedAt)
+            let finish: @MainActor @Sendable (ClipboardItem?) -> Void = { [weak self] item in
+                guard let self else { return }
+                let valid = self.ingest.complete(ticket)
+                guard let item else { return }
+                // 変換中に履歴の保存が失敗し始めた・設定が変わった場合は使わない（書いた画像は回収する）
+                if valid && self.model.canCaptureImages {
+                    self.model.addToHistory(item)
+                } else if let name = item.imageFileName {
+                    persister.discard(name)
+                }
+            }
+            imageQueue.async {
+                let item = ImageStore.store(job)
+                DispatchQueue.main.async { MainActor.assumeIsolated { finish(item) } }
+            }
+        }
+    }
+}
+
+struct ImageJob: Sendable {
+    let data: Data
+    let isPNG: Bool
+    let store: DataStore
+    /// 画像を書く前に「未確定」として記録する（履歴に載らずに終了しても、次の起動で回収できるように）
+    let persister: HistoryPersister
+    let source: String?
+    let capturedAt: Date
+}
+
+enum ImageStore {
+    /// 検証済みの画像データを PNG にして 0600 で保存する（バックグラウンドで呼ぶ）。所有する images にだけ書く。
+    /// デコード前にピクセル数、変換後にデータ量を確かめる。
+    static func store(_ job: ImageJob) -> ClipboardItem? {
+        guard let src = CGImageSourceCreateWithData(job.data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
+              ImagePolicy.pixelsAllowed(width: w, height: h)
+        else { return nil }
+        var png = job.data
+        if !job.isPNG {
+            guard let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(dest, cg, nil)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            png = out as Data
+        }
+        guard png.count <= ImagePolicy.maxImageBytes else { return nil }
+        let name = UUID().uuidString + ".png"
+        // 記録できなければ書かない（履歴に載らずに終了したとき回収できないため）
+        guard job.persister.registerUnconfirmed(name) else { return nil }
+        do { try job.store.writeImage(png, fileName: name) } catch { job.persister.discard(name); return nil }
+        return ClipboardItem(kind: .image, imageFileName: name, imageWidth: w, imageHeight: h,
+                             contentHash: "i:" + StableHash.hex(of: png), createdAt: job.capturedAt, sourceBundleID: job.source)
+    }
+
+    /// Image I/O でダウンサンプリングした画像（元画像を丸ごとデコードしない）。データは DataStore.readImage で読んだもの。
+    static func downsampled(_ data: Data, maxPixel: Int) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+}
+
+// MARK: - 権限・アクセシビリティ
+
+enum Permissions {
+    static var accessibilityTrusted: Bool { AXIsProcessTrusted() }
+
+    /// 未許可ならシステムのダイアログを出す。
+    @discardableResult
+    static func requestAccessibility() -> Bool {
+        AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
+    static func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+// MARK: - キー送出
+
+/// 合成キーイベントを作って送る部品。
+/// イベントを送る関数は fileprivate で、このファイルの KeyOutput（送出の唯一の窓口）からしか呼べない。
+enum KeySender {
+    /// Work Keying が送った合成イベントの印（イベントタップで自分の送出を無視する）。
+    static let syntheticMark: Int64 = 0x574B_4559
+
+    /// キーを1回押す（key-down + key-up）。
+    fileprivate static func post(combo: KeyCombo) -> Bool {
+        let down = press(combo, down: true)
+        let up = press(combo, down: false)
+        return down && up
+    }
+
+    /// 修飾キー単体（Fn・右⌥ など）を押したときに立つフラグ（デバイス依存の左右ビットを含む）。
+    static func modifierFlag(for keyCode: UInt32) -> CGEventFlags? {
+        switch keyCode {
+        case KeyCode.fn: return .maskSecondaryFn
+        case KeyCode.leftCommand: return CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x08)
+        case KeyCode.rightCommand: return CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x10)
+        case KeyCode.control: return CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x01)
+        case KeyCode.rightControl: return CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x2000)
+        case KeyCode.leftShift: return CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x02)
+        case KeyCode.rightShift: return CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x04)
+        case KeyCode.leftOption: return CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x20)
+        case KeyCode.rightOption: return CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x40)
+        default: return nil
+        }
+    }
+
+    /// キーを押す・離す（押しっぱなしの送出用）。修飾キー単体は flagsChanged で送る。
+    /// 送れなかった（イベントを作れない・アクセシビリティが未許可）ときは false。
+    fileprivate static func press(_ combo: KeyCombo, down: Bool) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let base = cgFlags(fromCarbon: combo.modifiers)
+        // ソースは送出のたびにここで作る（スレッド間で共有しない）
+        let src = CGEventSource(stateID: .combinedSessionState)
+        guard let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(combo.keyCode), keyDown: down) else { return false }
+        if let flag = modifierFlag(for: combo.keyCode) {
+            e.type = .flagsChanged
+            e.flags = down ? base.union(flag) : base
+        } else {
+            e.flags = base
+        }
+        e.setIntegerValueField(.eventSourceUserData, value: syntheticMark)
+        e.post(tap: .cghidEventTap)
+        return true
+    }
+
+    /// 左 Control を1回押す（「Control キーを2回押す」の1回分。key-down + key-up）。
+    fileprivate static func tapDoubleControlKey() -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let src = CGEventSource(stateID: .combinedSessionState)
+        var events: [CGEvent] = []
+        for down in [true, false] {
+            guard let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(KeyCombo.doubleControlKey.keyCode), keyDown: down) else { return false }
+            e.type = .flagsChanged
+            e.flags = down ? .maskControl : []
+            e.setIntegerValueField(.eventSourceUserData, value: syntheticMark)
+            events.append(e)
+        }
+        for e in events { e.post(tap: .cghidEventTap) }
+        return true
+    }
+
+    static func cgFlags(fromCarbon m: UInt32) -> CGEventFlags {
+        var f: CGEventFlags = []
+        if m & KeyCombo.cmd != 0 { f.insert(.maskCommand) }
+        if m & KeyCombo.shift != 0 { f.insert(.maskShift) }
+        if m & KeyCombo.option != 0 { f.insert(.maskAlternate) }
+        if m & KeyCombo.control != 0 { f.insert(.maskControl) }
+        return f
+    }
+
+    static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var m: UInt32 = 0
+        if flags.contains(.command) { m |= KeyCombo.cmd }
+        if flags.contains(.shift) { m |= KeyCombo.shift }
+        if flags.contains(.option) { m |= KeyCombo.option }
+        if flags.contains(.control) { m |= KeyCombo.control }
+        return m
+    }
+}
+
+/// キー送出の唯一の窓口（メインスレッド）。単発の送出・音声入力のトグル・Control 2回・英数/かな・ホールドのすべてがここを通る。
+///
+/// 同じ仮想キーコードへの競合を1か所で扱う（規則は Core の HoldLedger）:
+/// - 押し続けているキーコードには、1回押し（key-down + key-up）を送らない。送る直前に毎回確かめる
+///   （Control 2回の2回目のように、後から送る分も送る時点で確かめる）
+/// - 同じキーコードを別の修飾キーで同時に押し続けない（⌃Space と ⌥Space など）
+/// - 同じ組み合わせを複数の割り当てが押しているときは、最後の1つが離されるまで key-up を送らない
+@MainActor
+final class KeyOutput {
+    static let shared = KeyOutput()
+
+    enum Outcome: Equatable {
+        case sent
+        /// 送れなかった（イベントを作れない・アクセシビリティが未許可）
+        case failed
+        /// 同じキーコードを押し続けているので送らなかった（押し続けている組み合わせ）
+        case blocked(KeyCombo)
+    }
+
+    private var holds = HoldLedger()
+    /// 割り当てごとの押しっぱなしの上限タイマー（離した通知が来ない場合でもキーを押したままにしない）
+    private var holdTimers: [UUID: DispatchWorkItem] = [:]
+    /// key-up を送れなかったキーの再試行
+    private var upRetry: Timer?
+    private static let maxHold: TimeInterval = 120
+    private static let doubleControlInterval: TimeInterval = 0.08
+
+    /// 押し続けている、同じキーコードの組み合わせ。
+    private func held(sameKeyAs key: KeyCombo) -> KeyCombo? {
+        holds.blocksSingleSend(of: key) ? holds.heldKeys.first { $0.keyCode == key.keyCode } : nil
+    }
+
+    /// キーを1回押す（key-down + key-up）。
+    func sendOnce(_ combo: KeyCombo) -> Outcome {
+        if let held = held(sameKeyAs: combo) { return .blocked(held) }
+        return KeySender.post(combo: combo) ? .sent : .failed
+    }
+
+    /// 「Control キーを2回押す」を送る。2回目は少し後に送るので、送る時点でもう一度確かめる
+    /// （その間に左 Control のホールドが始まっていたら、2回目は送らない）。
+    func doubleControl() -> Outcome {
+        let first = tapDoubleControlKey()
+        guard first == .sent else { return first }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleControlInterval) {
+            MainActor.assumeIsolated { _ = KeyOutput.shared.tapDoubleControlKey() }
+        }
+        return .sent
+    }
+
+    private func tapDoubleControlKey() -> Outcome {
+        if let held = held(sameKeyAs: .doubleControlKey) { return .blocked(held) }
+        return KeySender.tapDoubleControlKey() ? .sent : .failed
+    }
+
+    /// owner（割り当て）が key を押し続ける。release(owner:) か上限時間で離す。
+    func hold(_ key: KeyCombo, owner: UUID) -> Outcome {
+        release(owner: owner)
+        switch holds.press(owner: owner, key: key) {
+        case .conflict(let held):
+            return .blocked(held)
+        case .sendDown:
+            guard KeySender.press(key, down: true) else {
+                // key-down を送れなかった。押していない扱いに戻す（key-up も送らない）
+                _ = holds.release(owner: owner)
+                return .failed
+            }
+        case .shared:
+            break
+        }
+        let work = DispatchWorkItem { MainActor.assumeIsolated { KeyOutput.shared.release(owner: owner) } }
+        holdTimers[owner] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxHold, execute: work)
+        return .sent
+    }
+
+    func release(owner: UUID) {
+        holdTimers.removeValue(forKey: owner)?.cancel()
+        if let key = holds.release(owner: owner) { sendUp(key) }
+    }
+
+    /// 押し続けているキーをすべて離す（ホットキーを登録し直す・一時停止する・終了するとき）。
+    func releaseAll() {
+        for (_, w) in holdTimers { w.cancel() }
+        holdTimers.removeAll()
+        for key in holds.releaseAll() { sendUp(key) }
+    }
+
+    /// key-up を送る。送れなければ（権限の失効など）覚えておき、送れるまで1秒ごとに再試行する。
+    private func sendUp(_ key: KeyCombo) {
+        if KeySender.press(key, down: false) {
+            holds.upSucceeded(key)
+            return
+        }
+        holds.upFailed(key)
+        guard upRetry == nil else { return }
+        upRetry = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            MainActor.assumeIsolated { KeyOutput.shared.retryUps() }
+        }
+    }
+
+    private func retryUps() {
+        for k in holds.pendingUps where KeySender.press(k, down: false) { holds.upSucceeded(k) }
+        if holds.pendingUps.isEmpty {
+            upRetry?.invalidate()
+            upRetry = nil
+        }
+    }
+}
+
+// MARK: - クリップボードへコピー
+
+/// 履歴・スニペットを選んだときの処理。クリップボードへコピーするだけで、⌘V は送らない（自動ペーストは v0.1 の範囲外）。
+///
+/// 1. 画像はファイルをバックグラウンドで読む（選んだ時点の世代を基準にし、待つ間の新しいコピーは上書きしない）
+/// 2. スニペットは ClipboardCopier.prepare — 除外判定と本文を同じ世代・監視と同じ手掛かり・共有の機密判定で読む（機密なら中止）
+/// 3. 1回だけ書く。元の内容の保存・復元はしない（貼り付けはユーザーが ⌘V で行う）
+@MainActor
+final class CopyService {
+    private let model: AppModel
+    private let monitor: ClipboardMonitor
+    private let copier = ClipboardCopier(pasteboard: SystemPasteboard.shared)
+    private var token = OperationToken()
+    private let fileQueue = DispatchQueue(label: "work-keying.copy-files", qos: .userInitiated)
+
+    init(model: AppModel, monitor: ClipboardMonitor) {
+        self.model = model
+        self.monitor = monitor
+    }
+
+    func copy(_ entry: PanelEntry) {
+        let op = token.begin() // 前の読み込み待ちは無効になる
+        let baseline = SystemPasteboard.shared.changeCount
+        loadContent(entry) { [weak self] content, touchID in
+            guard let self, self.token.isCurrent(op) else { return }
+            guard let content else {
+                Toast.show("履歴の内容を読み込めませんでした", symbol: "exclamationmark.triangle.fill")
+                return
+            }
+            let prep = self.copier.prepare(
+                content,
+                baselineChangeCount: touchID == nil ? nil : baseline,
+                hints: self.monitor.currentHints(),
+                excluded: Set(self.model.settings.excludedBundleIDs),
+                ledger: self.monitor.ledger
+            )
+            guard case .ready(let prepared) = prep else {
+                if case .blocked(let reason) = prep { Toast.show(reason, symbol: "lock.fill") }
+                return
+            }
+            switch self.copier.write(prepared) {
+            case .copied(let gen):
+                self.monitor.skipOwnChange(gen)
+                if let touchID { self.model.touch(touchID) }
+                Toast.show(touchID == nil ? "スニペットをコピーしました（⌘V で貼り付け）" : "コピーしました（⌘V で貼り付け）",
+                           symbol: "doc.on.clipboard.fill")
+            case .clipboardChanged:
+                Toast.show("読み込み中に新しいコピーがあったため中止しました", symbol: "exclamationmark.triangle.fill")
+            case .superseded:
+                Toast.show("直後に別のコピーがあったため、そちらを残しました", symbol: "exclamationmark.triangle.fill")
+            case .failed:
+                Toast.show("クリップボードへのコピーに失敗しました", symbol: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    /// スニペットをショートカットから直接コピーする（パネルなし）。
+    func copySnippet(id: UUID) {
+        guard let s = model.snippets.first(where: { $0.id == id }) else { NSSound.beep(); return }
+        copy(.snippet(s))
+    }
+
+    /// 書き込む内容を用意する。画像ファイルの読み込みはバックグラウンドで行う。
+    private func loadContent(_ entry: PanelEntry, completion: @escaping @MainActor @Sendable (CopyContent?, UUID?) -> Void) {
+        switch entry {
+        case .snippet(let s):
+            completion(.snippet(s), nil)
+        case .clip(let item):
+            switch item.kind {
+            case .text, .url:
+                guard let text = item.text else { completion(nil, nil); return }
+                var reps = [PasteboardType.utf8Text: Data(text.utf8)]
+                if item.kind == .url { reps[PasteboardType.url] = Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8) }
+                completion(.item(reps), item.id)
+            case .image:
+                guard let name = item.imageFileName, model.store.imagesAvailable else { completion(nil, nil); return }
+                let id = item.id
+                let store = model.store
+                fileQueue.async {
+                    let data = store.readImage(name) // 確認済みの images から、リンクをたどらずに読む
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { completion(data.map { .item([PasteboardType.png: $0]) }, id) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - グローバルホットキー（Carbon。アクセシビリティ権限なしで動く）
+
+@MainActor
+final class HotKeyCenter: ObservableObject {
+    private var refs: [EventHotKeyRef] = []
+    private var bindings: [UInt32: ShortcutBinding] = [:]
+    private var handlerInstalled = false
+    /// 押した（true）・離した（false）。離した通知はホールド式の音声入力で使う
+    var onAction: ((ShortcutBinding, Bool) -> Void)?
+    /// 登録を外す直前（押し続けているキーを離すため）
+    var willUnregister: (() -> Void)?
+    /// macOS が登録を拒否した割り当て（設定画面に表示する。設定上の衝突とは別）
+    @Published private(set) var failedIDs: Set<UUID> = []
+    /// ホットキーの受け取り口を用意できなかった（すべてのショートカットが反応しない）
+    @Published private(set) var handlerFailed = false
+    /// キーの録音中は登録しない。録音が終わったら最後の設定で登録し直す
+    private(set) var isSuspended = false
+    private var lastSettings: AppSettings?
+
+    static let shared = HotKeyCenter()
+
+    /// 問題（予約キー・合成キーとの衝突・重複・危険な URL など）のある割り当ては登録しない（ShortcutValidator.isRunnable）。
+    func register(_ settings: AppSettings) {
+        lastSettings = settings
+        guard !isSuspended else { return } // 録音中は登録しない（録音が終わったら resume で登録する）
+        installHandlerIfNeeded()
+        unregisterAll()
+        var failed = Set<UUID>()
+        var seen = Set<KeyCombo>()
+        for (i, b) in settings.bindings.enumerated() where ShortcutValidator.isRunnable(b, in: settings) && !seen.contains(b.combo) {
+            seen.insert(b.combo)
+            let id = UInt32(i + 1)
+            var ref: EventHotKeyRef?
+            let hkID = EventHotKeyID(signature: OSType(0x574B_4559), id: id) // 'WKEY'
+            let status = RegisterEventHotKey(b.combo.keyCode, b.combo.modifiers, hkID, GetApplicationEventTarget(), 0, &ref)
+            if status == noErr, let ref {
+                refs.append(ref)
+                bindings[id] = b
+            } else {
+                failed.insert(b.id)
+            }
+        }
+        if failedIDs != failed { failedIDs = failed }
+    }
+
+    /// 設定画面でキーを記録している間は、すべてのホットキーを外す。
+    func suspend() {
+        isSuspended = true
+        unregisterAll()
+    }
+
+    /// 記録が終わった。最後の設定で登録し直す。
+    func resume() {
+        guard isSuspended else { return }
+        isSuspended = false
+        if let lastSettings { register(lastSettings) }
+    }
+
+    private func unregisterAll() {
+        willUnregister?()
+        for r in refs { UnregisterEventHotKey(r) }
+        refs.removeAll()
+        bindings.removeAll()
+    }
+
+    fileprivate func fire(id: UInt32, pressed: Bool) {
+        if let b = bindings[id] { onAction?(b, pressed) }
+    }
+
+    private func installHandlerIfNeeded() {
+        guard !handlerInstalled else { return }
+        var specs = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
+        ]
+        let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
+            var hkID = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hkID)
+            let id = hkID.id
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            DispatchQueue.main.async { MainActor.assumeIsolated { HotKeyCenter.shared.fire(id: id, pressed: pressed) } }
+            return noErr
+        }, specs.count, &specs, nil, nil)
+        // 失敗したら次の登録でもう一度試す（成功するまで handlerInstalled を立てない）
+        handlerInstalled = status == noErr
+        if handlerFailed != (status != noErr) { handlerFailed = status != noErr }
+    }
+}
+
+// MARK: - Command 空打ちで 英数 / かな
+
+/// CGEventTap で左右 Command の単独押しを検出する（アクセシビリティ権限が必要）。
+/// タップはメインの RunLoop に置き、状態はすべてメインで扱う。判定は Core の CommandKanaDetector。
+@MainActor
+final class CommandKanaTap {
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var detector = CommandKanaDetector()
+    private(set) var isRunning = false
+
+    static let shared = CommandKanaTap()
+
+    // IOKit のデバイス依存フラグ（左右 Command）
+    private static let leftCmdMask: UInt64 = 0x0000_0008
+    private static let rightCmdMask: UInt64 = 0x0000_0010
+
+    @discardableResult
+    func start() -> Bool {
+        guard tap == nil else { return true }
+        detector.reset()
+        let types: [CGEventType] = [.flagsChanged, .keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: { _, type, event, _ in
+                // メイン RunLoop で呼ばれる
+                MainActor.assumeIsolated { CommandKanaTap.shared.handle(type: type, event: event) }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: nil
+        ) else { return false }
+        self.tap = tap
+        source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        isRunning = true
+        return true
+    }
+
+    func stop() {
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        tap = nil
+        source = nil
+        isRunning = false
+        detector.reset()
+    }
+
+    private func handle(type: CGEventType, event: CGEvent) {
+        let tapEvent: CommandKanaDetector.TapEvent
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            // 無効化中のイベントは失われているので、候補を捨ててから再開する
+            _ = detector.handle(.tapDisabled, time: 0)
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return
+        case .flagsChanged:
+            if event.getIntegerValueField(.eventSourceUserData) == KeySender.syntheticMark { return }
+            let flags = event.flags
+            let others = flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskSecondaryFn])
+            tapEvent = .flagsChanged(
+                keyCode: UInt32(event.getIntegerValueField(.keyboardEventKeycode)),
+                leftDown: flags.rawValue & Self.leftCmdMask != 0,
+                rightDown: flags.rawValue & Self.rightCmdMask != 0,
+                otherModifiers: !others.isEmpty
+            )
+        case .keyDown:
+            if event.getIntegerValueField(.eventSourceUserData) == KeySender.syntheticMark { return }
+            tapEvent = .keyDown
+        case .keyUp:
+            if event.getIntegerValueField(.eventSourceUserData) == KeySender.syntheticMark { return }
+            tapEvent = .keyUp
+        default:
+            tapEvent = .pointer
+        }
+        switch detector.handle(tapEvent, time: ProcessInfo.processInfo.systemUptime) {
+        // 英数/かな も送出の窓口を通す（同じキーを押し続けている間は送らない）
+        case .eisu: _ = KeyOutput.shared.sendOnce(KeyCombo(keyCode: KeyCode.jisEisu))
+        case .kana: _ = KeyOutput.shared.sendOnce(KeyCombo(keyCode: KeyCode.jisKana))
+        case nil: break
+        }
+    }
+}
+
+// MARK: - 小さな通知（トースト）
+
+@MainActor
+enum Toast {
+    private static var panel: NSPanel?
+    private static var hideWork: DispatchWorkItem?
+
+    static func show(_ message: String, symbol: String = "info.circle.fill") {
+        let label = NSTextField(labelWithString: message)
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = .labelColor
+        let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
+        icon.contentTintColor = .secondaryLabelColor
+        let stack = NSStackView(views: [icon, label])
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
+        let size = stack.fittingSize
+
+        let p = panel ?? {
+            let p = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+            p.level = .popUpMenu
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.ignoresMouseEvents = true
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+            panel = p
+            return p
+        }()
+        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        blur.material = .hudWindow
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+        blur.wantsLayer = true
+        blur.layer?.cornerRadius = size.height / 2
+        blur.layer?.masksToBounds = true
+        stack.frame = blur.bounds
+        blur.addSubview(stack)
+        p.contentView = blur
+        if let vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            p.setFrame(NSRect(x: vf.midX - size.width / 2, y: vf.minY + 120, width: size.width, height: size.height), display: true)
+        }
+        p.alphaValue = 1
+        p.orderFrontRegardless()
+        hideWork?.cancel()
+        let work = DispatchWorkItem {
+            MainActor.assumeIsolated {
+                NSAnimationContext.runAnimationGroup { $0.duration = 0.25; p.animator().alphaValue = 0 }
+            }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: work)
+    }
+}
+
+// MARK: - アプリの検索・起動・前面化
+
+/// Bundle ID・選んだ場所・アプリ名でアプリを探し、起動・前面化する（解決の規則は Core の AppResolver）。
+/// 起動・前面化の結果は完了ハンドラーで返す（失敗を成功として表示しない）。
+@MainActor
+enum AppLocator {
+    /// アプリ名で探す場所（/Applications・~/Applications・システムのアプリ）
+    static var searchDirectories: [URL] {
+        [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/Applications/Utilities"),
+         URL(fileURLWithPath: "/System/Applications"), URL(fileURLWithPath: "/System/Applications/Utilities"),
+         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+    }
+
+    static var resolver: AppResolver {
+        AppResolver(lookupBundleID: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
+                    bundleIDAt: { Bundle(url: $0)?.bundleIdentifier },
+                    exists: { FileManager.default.fileExists(atPath: $0.path) },
+                    searchDirectories: searchDirectories)
+    }
+
+    static func url(bundleID: String, name: String, path: String = "") -> URL? {
+        resolver.resolve(bundleID: bundleID, name: name, path: path)
+    }
+
+    /// 起動中のアプリ。Bundle ID があれば ID だけで探す（同名の別アプリを使わない）。
+    static func running(bundleID: String, name: String, path: String = "") -> NSRunningApplication? {
+        let id = bundleID.trimmingCharacters(in: .whitespaces)
+        // 選んだ場所のアプリが使えるなら、その場所で起動しているものだけを探す（同じ ID の別コピーは使わない）
+        if resolver.prefersPickedPath(bundleID: id, path: path) {
+            let target = URL(fileURLWithPath: path)
+            return NSWorkspace.shared.runningApplications.first { $0.bundleURL.map { AppResolver.samePlace($0, target) } ?? false }
+        }
+        if !id.isEmpty { return NSRunningApplication.runningApplications(withBundleIdentifier: id).first }
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty else { return nil }
+        return NSWorkspace.shared.runningApplications.first { $0.localizedName == n || $0.bundleURL?.deletingPathExtension().lastPathComponent == n }
+    }
+
+    static func isRunning(bundleID: String, name: String, path: String = "") -> Bool { running(bundleID: bundleID, name: name, path: path) != nil }
+
+    /// 前面に出す（起動していなければ起動）。結果（成功・失敗の理由）を完了ハンドラーで返す。
+    static func activate(bundleID: String, name: String, path: String = "", completion: @escaping @MainActor (String?) -> Void) {
+        if let app = running(bundleID: bundleID, name: name, path: path) {
+            app.unhide()
+            completion(app.activate(options: [.activateAllWindows]) ? nil : "\(displayName(name, bundleID)) を前面にできませんでした")
+            return
+        }
+        open(bundleID: bundleID, name: name, path: path, activates: true, completion: completion)
+    }
+
+    /// 既に前面なら隠す（もう一度押すと元のアプリに戻れる）。それ以外は前面に出す。失敗は通知する。
+    static func toggleFront(bundleID: String, name: String, path: String = "") {
+        if let app = running(bundleID: bundleID, name: name, path: path), app.isActive {
+            app.hide()
+            return
+        }
+        activate(bundleID: bundleID, name: name, path: path) { error in
+            if let error { NSSound.beep(); Toast.show(error, symbol: "exclamationmark.triangle.fill") }
+        }
+    }
+
+    /// 前面にせずに起動する（音声入力アプリをキーで呼び出す前の準備）。
+    static func launchInBackground(bundleID: String, name: String, completion: @escaping @MainActor (String?) -> Void) {
+        open(bundleID: bundleID, name: name, path: "", activates: false, completion: completion)
+    }
+
+    static func displayName(_ name: String, _ bundleID: String) -> String {
+        name.isEmpty ? (bundleID.isEmpty ? "アプリ" : bundleID) : name
+    }
+
+    private static func open(bundleID: String, name: String, path: String, activates: Bool, completion: @escaping @MainActor (String?) -> Void) {
+        guard let url = url(bundleID: bundleID, name: name, path: path) else {
+            completion("\(displayName(name, bundleID)) が見つかりません\(bundleID.isEmpty ? "" : "（Bundle ID \(bundleID) のアプリ）")")
+            return
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = activates
+        // 解決した場所のアプリだけを開く（同じ Bundle ID の、別の場所で起動中のコピーに置き換えさせない）
+        cfg.allowsRunningApplicationSubstitution = false
+        let label = displayName(name, bundleID)
+        Task { @MainActor in
+            do {
+                let app = try await NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+                // 起動したアプリが、解決した場所・Bundle ID のものかを確かめる（違えば成功として扱わない）
+                let ok = AppResolver.launchMatches(requested: url, bundleID: bundleID,
+                                                   launchedURL: app.bundleURL, launchedBundleID: app.bundleIdentifier)
+                completion(ok ? nil : "\(label) として起動したアプリが、指定した場所・Bundle ID のものか確認できませんでした")
+            } catch {
+                completion("\(label) を起動できませんでした（\(error.localizedDescription)）")
+            }
+        }
+    }
+}
+
+// MARK: - URL を開くアプリ
+
+@MainActor
+enum URLHandler {
+    /// URL を開くアプリ（Bundle ID とインストール先）。独自スキームの許可と比べ、確かめたこのアプリを指定して開く。
+    static func ref(of appURL: URL) -> URLHandlerRef {
+        let path = appURL.resolvingSymlinksInPath().standardizedFileURL.path
+        return URLHandlerRef(handler: Bundle(url: appURL)?.bundleIdentifier ?? path, path: path)
+    }
+
+    /// 確かめたアプリ（appURL）を指定して URL を開く。既定のアプリの設定には任せない
+    /// （確かめてから開くまでの間に既定のアプリが変わっても、確かめたアプリ以外には渡さない）。
+    static func open(_ url: URL, withApplicationAt appURL: URL, completion: @escaping @MainActor (String?) -> Void) {
+        let cfg = NSWorkspace.OpenConfiguration()
+        // 同じ Bundle ID の、別の場所で起動中のコピーに置き換えさせない
+        cfg.allowsRunningApplicationSubstitution = false
+        let bundleID = Bundle(url: appURL)?.bundleIdentifier ?? ""
+        Task { @MainActor in
+            do {
+                let app = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg)
+                let ok = AppResolver.launchMatches(requested: appURL, bundleID: bundleID,
+                                                   launchedURL: app.bundleURL, launchedBundleID: app.bundleIdentifier)
+                completion(ok ? nil : "URL を開いたアプリが、確認したアプリか確かめられませんでした")
+            } catch {
+                completion("URL を開けませんでした（\(error.localizedDescription)）")
+            }
+        }
+    }
+}
+
+extension Result where Failure == URLActionPolicy.Rejection {
+    var failureMessage: String? {
+        if case .failure(let r) = self { return r.message }
+        return nil
+    }
+}

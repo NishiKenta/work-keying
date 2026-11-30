@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# 対象は Apple Silicon（arm64）だけ。macos-15 は arm64 のランナー（Intel は macos-15-intel で、使わない）。
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0 # build-app.sh がコミット数をビルド番号に使う
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          xcode-select -p
+          swift --version
+          test "$(uname -m)" = arm64
+      - name: Unit tests
+        run: scripts/test.sh
+      - name: Release build (arm64, strict concurrency)
+        run: swift build -c release --arch arm64 -Xswiftc -strict-concurrency=complete
+      - name: App bundle
+        run: |
+          scripts/build-app.sh
+          plutil -lint "build/Work Keying.app/Contents/Info.plist"
+          codesign --verify --deep --strict --verbose=2 "build/Work Keying.app"
+          test "$(lipo -archs "build/Work Keying.app/Contents/MacOS/WorkKeying")" = arm64

@@ -8,7 +8,8 @@ import WorkKeyingCore
 ///
 /// - macOS のトラッキング速度（システム設定）は一切書き換えない。倍率を掛けるのは、トリガーキーを押している間に
 ///   届いた移動のイベントだけ。キーを離す・停止する・終了する・落ちると、何もしない＝通常の速さに戻る
-/// - 位置は Core の CursorMath（前回置いた位置 + 移動量 × 倍率、画面の端・ディスプレイの境目で止める）で決める
+/// - 位置は Core の CursorBoostTracker（本物のカーソル位置で測った手の動き × 倍率を小数の仮想の位置に積み上げ、丸めた整数の
+///   位置に置く。画面の端・ディスプレイの境目で止める）で決める（v0.5.1）
 /// - 修飾キー（右⌥ など）はそのまま通す。それ以外のトリガーキー（テンキーなど）は、修飾キーなしで押した押下と、
 ///   その離脱だけを止める（⌥Space など修飾キー付きの入力は止めない。v0.4 レビュー 中4）
 /// - 素通し・キーの記録の間は、キーを止めない（修飾キーのルールだけ効く）
@@ -293,28 +294,42 @@ final class CursorSpeedEngine: @unchecked Sendable {
                 return true
             }
             let delta = CGVector(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: event.getDoubleValueField(.mouseEventDeltaY))
-            let location = event.location
-            // ワープに失敗した押下の間は調整しない（画面のカーソルとアプリが受け取る位置をずらさない）
-            let target = warpFailed ? nil : tracker.next(location: location, delta: delta, multiplier: rule.multiplier, displays: displays)
-            let applied = tracker.lastApplied
-            lock.unlock()
-            guard let target else { return true }
-            // 先に画面上のカーソルを動かし（OS の設定は変えない）、成功したときだけイベントの位置を同じにする。
-            // 失敗したら元のイベントのまま返し、この押下の間は調整しない（v0.4 第2回レビュー 中5）
-            guard CGWarpMouseCursorPosition(target) == .success else {
-                lock.lock()
-                warpFailed = true
+            // 手の動きは、イベントの位置ではなく今の本物のカーソル位置で測る（v0.5.1。イベントの位置・移動量には自分のワープが
+            // 混ざり、v0.5 では 2.0x が暴走・0.6x が止まった。docs/v0.5.1-report.md）。照会は共有メモリの読み出しで速い
+            // （読めなければ、このイベントは調整せず測り直す。イベントの位置で代用するとワープが混ざる）
+            guard let cursor = Self.currentCursor() else {
                 tracker.reset()
                 lock.unlock()
                 return true
             }
-            // ワープの直後はハードウェアの移動が約 0.25 秒抑制される（v0.4 で実機の加速が効かなかった原因の1つ）。
-            // マウスとカーソルの結び付けを明示して抑制を解く（結び付けを外すことはしない。既定の状態のまま）
-            CGAssociateMouseAndMouseCursorPosition(1)
-            event.location = target
-            // アプリに渡す移動量は、実際に動かした量（画面の端で止めた分を含む）と揃える
-            event.setDoubleValueField(.mouseEventDeltaX, value: applied.dx)
-            event.setDoubleValueField(.mouseEventDeltaY, value: applied.dy)
+            // ワープに失敗した押下の間は調整しない（画面のカーソルとアプリが受け取る位置をずらさない）
+            let step = warpFailed ? nil : tracker.next(cursor: cursor, delta: delta, multiplier: rule.multiplier, displays: displays)
+            lock.unlock()
+            guard let step else { return true }
+            if let place = step.warp {
+                // 先に画面上のカーソルを動かし（OS の設定は変えない）、成功したときだけイベントの位置を同じにする。
+                // 失敗したら元のイベントのまま返し、この押下の間は調整しない（v0.4 第2回レビュー 中5）
+                guard CGWarpMouseCursorPosition(place) == .success else {
+                    lock.lock()
+                    warpFailed = true
+                    tracker.reset()
+                    lock.unlock()
+                    return true
+                }
+                // ワープの直後はハードウェアの移動が約 0.25 秒抑制される（v0.4 で実機の加速が効かなかった原因の1つ）。
+                // マウスとカーソルの結び付けを明示して抑制を解く（結び付けを外すことはしない。既定の状態のまま）
+                CGAssociateMouseAndMouseCursorPosition(1)
+                // 置いた後の本物の位置を読み直して、次の手の動きの基準にする（ワープの切り捨て・置いた直後の動きを含めて測る）
+                let actual = Self.currentCursor()
+                lock.lock()
+                tracker.placed(actual: actual)
+                lock.unlock()
+            }
+            event.location = step.location
+            // アプリに渡す移動量は、前回アプリに渡した整数の位置からの差（整数のフィールド。小数を書くと ×0.6 で毎回 0 に
+            // 切り捨てられ、移動量を使うアプリのドラッグが止まった。v0.5.1 第1回レビュー 中）
+            event.setIntegerValueField(.mouseEventDeltaX, value: Int64(step.applied.dx))
+            event.setIntegerValueField(.mouseEventDeltaY, value: Int64(step.applied.dy))
             lock.lock()
             boostedEvents &+= 1
             lock.unlock()
@@ -340,6 +355,13 @@ final class CursorSpeedEngine: @unchecked Sendable {
             return ModifierKeyState.stillDown(code, keyStates: [key], flags: [CGEventSource.flagsState(source).rawValue])
         }
         return CGEventSource.keyState(source, key: CGKeyCode(code))
+    }
+
+    /// 今の本物のカーソル位置（グローバル座標＝左上原点。イベントの位置と同じ座標）。ワープの直後に呼んでも置いた後の位置を返す
+    /// （macOS 27 実機で確認。WindowServer の共有メモリの読み出しで 1μs 未満）。
+    static func currentCursor() -> CGPoint? {
+        guard let p = CGEvent(source: nil)?.location, p.x.isFinite, p.y.isFinite else { return nil }
+        return p
     }
 
     /// セッションの段階のフラグで、その修飾キーが押されているか（リマップツールが送った修飾キーの確認。第2回レビュー 中3）。

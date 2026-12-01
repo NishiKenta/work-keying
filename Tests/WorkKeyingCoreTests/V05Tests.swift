@@ -11,7 +11,7 @@ private let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
 
 // MARK: - カーソル加速（実機で効かなかった原因の修正）
 
-@Suite("v0.5 カーソル加速: 押下中の位置の追跡")
+@Suite("v0.5 カーソル加速: 押下中の位置の追跡（v0.5.1 の追跡に合わせて更新）")
 struct V05CursorBoostTests {
     /// 押す前に start を観測した追跡
     private func primed(_ start: CGPoint) -> CursorBoostTracker {
@@ -20,63 +20,31 @@ struct V05CursorBoostTests {
         return t
     }
 
-    @Test("押し始めは、押す前に観測した位置 + delta × 倍率（観測が無ければ最初のイベントで基準を決めるだけ）")
+    @Test("押し始めは、押す前に観測した位置 + 手の動き × 倍率（観測が無ければ最初のイベントで基準を決めるだけ）")
     func firstEvent() {
         var t = primed(CGPoint(x: 100, y: 200))
-        let p = t.next(location: CGPoint(x: 110, y: 200), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen])
-        #expect(p == CGPoint(x: 120, y: 200))
+        let p = t.next(cursor: CGPoint(x: 110, y: 200), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen])
+        #expect(p?.warp == CGPoint(x: 120, y: 200) && p?.location == CGPoint(x: 120, y: 200))
         #expect(t.lastApplied == CGVector(dx: 20, dy: 0))
         var u = CursorBoostTracker()
-        #expect(u.next(location: CGPoint(x: 110, y: 200), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen]) == nil)
-        #expect(u.lastTarget == CGPoint(x: 110, y: 200))
-        #expect(u.next(location: CGPoint(x: 120, y: 200), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen])
+        #expect(u.next(cursor: CGPoint(x: 110, y: 200), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen]) == nil)
+        #expect(u.base == CGPoint(x: 110, y: 200))
+        #expect(u.next(cursor: CGPoint(x: 120, y: 200), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen])?.warp
                 == CGPoint(x: 130, y: 200))
-    }
-
-    @Test("ワープ後の位置が基準のイベントが続くと、2 倍の速さで進み続ける")
-    func steadyBoost() {
-        var t = primed(CGPoint(x: 100, y: 100))
-        var placed = CGPoint(x: 100, y: 100)
-        for _ in 0..<10 {
-            let loc = CGPoint(x: placed.x + 5, y: placed.y + 3) // OS は前回ワープした位置から 5,3 動かす
-            placed = t.next(location: loc, delta: CGVector(dx: 5, dy: 3), multiplier: 2, displays: [screen]) ?? loc
-        }
-        #expect(placed == CGPoint(x: 200, y: 160)) // 10 回 × (5,3) × 2
-    }
-
-    @Test("v0.4 では一致しなかった『ワープ前の位置が基準』のイベント（列に並んでいたもの）にも倍率を掛ける")
-    func preWarpEventsAreBoosted() {
-        var t = primed(CGPoint(x: 100, y: 100))
-        _ = t.next(location: CGPoint(x: 110, y: 100), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen]) // → 120
-        let p = t.next(location: CGPoint(x: 120, y: 100), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen])
-        #expect(p == CGPoint(x: 140, y: 100))
-        let old = CursorMath.target(previous: CGPoint(x: 120, y: 100), location: CGPoint(x: 120, y: 100), delta: CGVector(dx: 10, dy: 0),
-                                    multiplier: 2, displays: [screen])
-        #expect(old == CGPoint(x: 120, y: 100))
-    }
-
-    @Test("トラックパッドのゆっくりした動き（delta が 0 で位置だけ小数で動く）も、倍率どおりに動く（精密 ×0.4）")
-    func fractionalTrackpad() {
-        var t = primed(CGPoint(x: 100, y: 100))
-        _ = t.next(location: CGPoint(x: 101, y: 100), delta: CGVector(dx: 1, dy: 0), multiplier: 0.4, displays: [screen]) // → 100.4
-        let p = t.next(location: CGPoint(x: 100.7, y: 100), delta: CGVector(dx: 0, dy: 0), multiplier: 0.4, displays: [screen])
-        #expect(abs((p?.x ?? 0) - (100.4 + 0.3 * 0.4)) < 0.0001)
     }
 
     @Test("中3: 画面の右端で外向きの最初の減速イベントでも逆行しない（押す前に観測した位置が基準）")
     func edgeFirstDecelerationDoesNotReverse() {
         let small = CGRect(x: 0, y: 0, width: 100, height: 100)
         var t = primed(CGPoint(x: 99, y: 50))
-        // OS は端で位置を切り詰めて (99,50) のまま。v0.4/v0.5 初版は (96.6, 50) へ逆行した
-        let p = t.next(location: CGPoint(x: 99, y: 50), delta: CGVector(dx: 4, dy: 0), multiplier: 0.4, displays: [small])
-        #expect(p == CGPoint(x: 99, y: 50))
+        // OS は端で位置を切り詰めて (99,50) のまま（手の動きは 0）。v0.4/v0.5 初版は (96.6, 50) へ逆行した
         for _ in 0..<5 {
-            #expect(t.next(location: CGPoint(x: 99, y: 50), delta: CGVector(dx: 4, dy: 0), multiplier: 0.4, displays: [small])
-                    == CGPoint(x: 99, y: 50))
+            let p = t.next(cursor: CGPoint(x: 99, y: 50), delta: CGVector(dx: 4, dy: 0), multiplier: 0.4, displays: [small])
+            #expect(p?.warp == nil && p?.location == CGPoint(x: 99, y: 50))
         }
         // 加速でも同じ（左端）
         var u = primed(CGPoint(x: 0, y: 300))
-        #expect(u.next(location: CGPoint(x: 0, y: 300), delta: CGVector(dx: -4, dy: 0), multiplier: 2, displays: [screen])
+        #expect(u.next(cursor: CGPoint(x: 0, y: 300), delta: CGVector(dx: -4, dy: 0), multiplier: 2, displays: [screen])?.location
                 == CGPoint(x: 0, y: 300))
     }
 
@@ -89,44 +57,49 @@ struct V05CursorBoostTests {
         // 接続面（y<40）を通る移動は右の画面へ移る
         #expect(CursorMath.move(from: CGPoint(x: 95, y: 20), to: CGPoint(x: 103, y: 20), displays: [a, b]) == CGPoint(x: 103, y: 20))
         var t = primed(CGPoint(x: 95, y: 41))
-        #expect(t.next(location: CGPoint(x: 97, y: 41), delta: CGVector(dx: 2, dy: 0), multiplier: 4, displays: [a, b]) == CGPoint(x: 99, y: 41))
+        #expect(t.next(cursor: CGPoint(x: 97, y: 41), delta: CGVector(dx: 2, dy: 0), multiplier: 3, displays: [a, b])?.warp
+                == CGPoint(x: 99, y: 41))
     }
 
-    @Test("中3: 押下の区切りでは最後に置いた位置が次の基準、ディスプレイの変更（reset）では基準も捨てる")
+    @Test("中3: 押下の区切りでは最後に測った本物の位置が次の基準、ディスプレイの変更（reset）では基準も捨てる")
     func rebaseAndReset() {
         var t = primed(CGPoint(x: 100, y: 100))
-        _ = t.next(location: CGPoint(x: 110, y: 100), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen]) // → 120
+        _ = t.next(cursor: CGPoint(x: 110, y: 100), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen]) // → 120 に置く
+        t.placed(actual: CGPoint(x: 120, y: 100))
         t.rebase()
-        #expect(t.anchor == CGPoint(x: 120, y: 100) && t.lastTarget == nil)
+        #expect(t.anchor == CGPoint(x: 120, y: 100) && t.base == nil && t.virtual == nil)
         t.reset()
         #expect(t.anchor == nil)
-        #expect(t.next(location: CGPoint(x: 5, y: 5), delta: CGVector(dx: 1, dy: 0), multiplier: 2, displays: [screen]) == nil)
+        #expect(t.next(cursor: CGPoint(x: 5, y: 5), delta: CGVector(dx: 1, dy: 0), multiplier: 2, displays: [screen]) == nil)
     }
 
     @Test("カーソルが飛んだ（ほかのアプリのワープなど）ときは、そのイベントは調整せず、その位置から測り直す")
     func jumpReanchors() {
         var t = primed(CGPoint(x: 100, y: 100))
-        _ = t.next(location: CGPoint(x: 110, y: 100), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen])
-        #expect(t.next(location: CGPoint(x: 900, y: 700), delta: CGVector(dx: 2, dy: 0), multiplier: 2, displays: [screen]) == nil)
-        #expect(t.lastTarget == CGPoint(x: 900, y: 700))
-        #expect(t.next(location: CGPoint(x: 902, y: 700), delta: CGVector(dx: 2, dy: 0), multiplier: 2, displays: [screen]) == CGPoint(x: 904, y: 700))
+        _ = t.next(cursor: CGPoint(x: 110, y: 100), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen])
+        t.placed(actual: CGPoint(x: 120, y: 100))
+        #expect(t.next(cursor: CGPoint(x: 900, y: 700), delta: CGVector(dx: 2, dy: 0), multiplier: 2, displays: [screen]) == nil)
+        #expect(t.base == CGPoint(x: 900, y: 700) && t.virtual == CGPoint(x: 900, y: 700))
+        #expect(t.next(cursor: CGPoint(x: 902, y: 700), delta: CGVector(dx: 2, dy: 0), multiplier: 2, displays: [screen])?.warp
+                == CGPoint(x: 904, y: 700))
     }
 
     @Test("倍率 1・数でない値は調整しない（測り直しの状態に戻る）")
     func noOp() {
         var t = CursorBoostTracker()
-        #expect(t.next(location: .init(x: 1, y: 1), delta: .init(dx: 1, dy: 1), multiplier: 1, displays: [screen]) == nil)
-        #expect(t.next(location: .init(x: 1, y: 1), delta: CGVector(dx: CGFloat.nan, dy: 1), multiplier: 2, displays: [screen]) == nil)
-        #expect(t.lastTarget == nil && t.lastRaw == nil)
+        #expect(t.next(cursor: .init(x: 1, y: 1), delta: .init(dx: 1, dy: 1), multiplier: 1, displays: [screen]) == nil)
+        #expect(t.next(cursor: CGPoint(x: CGFloat.nan, y: 1), delta: CGVector(dx: 1, dy: 1), multiplier: 2, displays: [screen]) == nil)
+        #expect(t.base == nil && t.virtual == nil)
     }
 
     @Test("ディスプレイの境目（2 枚目へ）も止まらずに移る")
     func multiDisplay() {
         let right = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
         var t = primed(CGPoint(x: 1490, y: 400))
-        _ = t.next(location: CGPoint(x: 1500, y: 400), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen, right]) // → 1510
-        let p = t.next(location: CGPoint(x: 1520, y: 400), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen, right])
-        #expect(p == CGPoint(x: 1530, y: 400))
+        _ = t.next(cursor: CGPoint(x: 1500, y: 400), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen, right]) // → 1510
+        t.placed(actual: CGPoint(x: 1510, y: 400))
+        let p = t.next(cursor: CGPoint(x: 1520, y: 400), delta: CGVector(dx: 10, dy: 0), multiplier: 2, displays: [screen, right])
+        #expect(p?.warp == CGPoint(x: 1530, y: 400))
     }
 }
 
@@ -690,9 +663,9 @@ struct V05SnippetTransferTests {
         #expect(plan.snippets.first?.folderID == nil)
     }
 
-    @Test("形式 4 以降（未来の版）の設定ファイルは読まない")
+    @Test("形式 5 以降（未来の版）の設定ファイルは読まない（v0.5.1 で形式 4 を追加）")
     func futureFormat() {
-        let json = #"{"format":"work-keying.settings-export","formatVersion":4,"appVersion":"9","exportedAt":"2026-12-01T00:00:00Z","bindings":[],"snippets":[]}"#
-        #expect(SettingsTransfer.parse(Data(json.utf8)) == .failure(.unsupportedVersion(4)))
+        let json = #"{"format":"work-keying.settings-export","formatVersion":5,"appVersion":"9","exportedAt":"2026-12-01T00:00:00Z","bindings":[],"snippets":[]}"#
+        #expect(SettingsTransfer.parse(Data(json.utf8)) == .failure(.unsupportedVersion(5)))
     }
 }

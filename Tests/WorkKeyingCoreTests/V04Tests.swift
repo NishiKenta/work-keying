@@ -148,14 +148,14 @@ struct V04CursorSpeedTests {
         #expect(abs(p.x - 504) < 0.0001 && abs(p.y - 397) < 0.0001)
     }
 
-    @Test("倍率 1・不正な値（NaN・範囲外）は安全側に（1 は動かさない・範囲は 0.2〜4.0）")
+    @Test("倍率 1・不正な値（NaN・範囲外）は安全側に（1 は動かさない・範囲は 0.3〜3.0。v0.5.1）")
     func safeValues() {
         let loc = CGPoint(x: 100, y: 100)
         #expect(CursorMath.target(previous: CGPoint(x: 95, y: 95), location: loc, delta: CGVector(dx: 5, dy: 5), multiplier: 1, displays: [main]) == loc)
         #expect(CursorMath.target(previous: CGPoint(x: 95, y: 95), location: loc, delta: CGVector(dx: CGFloat.nan, dy: 5), multiplier: 2, displays: [main]) == loc)
         #expect(CursorSpeedRule.clamp(.infinity) == 1)
-        #expect(CursorSpeedRule.clamp(10) == 4 && CursorSpeedRule.clamp(0) == 0.2)
-        #expect(CursorSpeedRule(keyCode: KeyCode.rightOption, multiplier: 99).multiplier == 4)
+        #expect(CursorSpeedRule.clamp(10) == 3 && CursorSpeedRule.clamp(0) == 0.3) // v0.5.1 で 0.3〜3.0
+        #expect(CursorSpeedRule(keyCode: KeyCode.rightOption, multiplier: 99).multiplier == 3)
     }
 
     @Test("画面の端の外には出さない（右端・下端は含めない）")
@@ -225,7 +225,7 @@ struct V04CursorSpeedTests {
         s.cursorSpeedRules[0].multiplier = 50
         let v = s.validated()
         #expect(v.cursorSpeedRules.count == CursorSpeedRule.maxRules)
-        #expect(v.cursorSpeedRules[0].multiplier == 4)
+        #expect(v.cursorSpeedRules[0].multiplier == 3)
     }
 
     @Test("保存形式: 往復しても同じ。読み込み時も倍率を範囲内にする")
@@ -234,7 +234,7 @@ struct V04CursorSpeedTests {
         #expect(try JSONDecoder().decode(CursorSpeedRule.self, from: JSONEncoder().encode(r)) == r)
         let raw = #"{"keyCode":61,"multiplier":12}"#
         let d = try JSONDecoder().decode(CursorSpeedRule.self, from: Data(raw.utf8))
-        #expect(d.multiplier == 4 && !d.enabled && d.keyCode == KeyCode.rightOption)
+        #expect(d.multiplier == 3 && !d.enabled && d.keyCode == KeyCode.rightOption)
         #expect(r.multiplierLabel == "×0.6" && CursorSpeedRule(keyCode: 0x3D, multiplier: 2).multiplierLabel == "×2.0")
     }
 }

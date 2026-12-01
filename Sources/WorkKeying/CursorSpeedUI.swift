@@ -23,7 +23,7 @@ struct CursorSpeedPane: View {
                         .frame(width: 40)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("キーを押している間だけ、カーソルを速く・ゆっくり").font(.system(size: 13.5, weight: .semibold))
-                        Text("例: 右⌥ を押しながら動かすと 2 倍速で画面の端へ、右⇧ を押しながらだと 0.4 倍で細かく合わせられます。")
+                        Text("例: 右⌥ を押しながら動かすと 1.5 倍速で画面の端へ、右⇧ を押しながらだと 0.4 倍で細かく合わせられます。")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
@@ -51,7 +51,7 @@ struct CursorSpeedPane: View {
                     Button {
                         let used = Set(model.settings.cursorSpeedRules.map(\.keyCode))
                         let key = CursorSpeedRule.suggestedKeys.first { !used.contains($0) } ?? KeyCode.rightOption
-                        model.settings.cursorSpeedRules.append(CursorSpeedRule(enabled: true, keyCode: key, multiplier: 2.0))
+                        model.settings.cursorSpeedRules.append(CursorSpeedRule(enabled: true, keyCode: key, multiplier: CursorSpeedRule.defaultBoost))
                     } label: { Label("ルールを追加", systemImage: "plus") }
                         .disabled(model.settings.cursorSpeedRules.count >= CursorSpeedRule.maxRules)
                     Spacer()

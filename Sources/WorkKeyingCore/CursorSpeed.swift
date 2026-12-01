@@ -15,7 +15,8 @@ public struct CursorSpeedRule: Codable, Hashable, Identifiable, Sendable {
     public var keyCode: UInt32
     public var multiplier: Double
 
-    public static let multiplierRange: ClosedRange<Double> = 0.2...4.0
+    /// v0.5.1 で 0.2〜4.0 から 0.3〜3.0 に（実機で 4 倍は速すぎて制御しにくく、0.2 倍は遅すぎた。範囲外の保存値は読み込み時に収める）
+    public static let multiplierRange: ClosedRange<Double> = 0.3...3.0
     /// 設定画面のプリセット（減速 2 つ・加速 4 つ）
     public static let presets: [Double] = [0.4, 0.6, 1.5, 2.0, 2.5, 3.0]
     public static let maxRules = 4
@@ -34,7 +35,7 @@ public struct CursorSpeedRule: Codable, Hashable, Identifiable, Sendable {
         self.init(id: try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
                   enabled: try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false,
                   keyCode: try c.decode(UInt32.self, forKey: .keyCode),
-                  multiplier: try c.decodeIfPresent(Double.self, forKey: .multiplier) ?? 2.0)
+                  multiplier: try c.decodeIfPresent(Double.self, forKey: .multiplier) ?? Self.defaultBoost)
     }
 
     public static func clamp(_ m: Double) -> Double {
@@ -54,9 +55,12 @@ public struct CursorSpeedRule: Codable, Hashable, Identifiable, Sendable {
 
     public var summary: String { "\(keyLabel) を押している間 \(multiplierLabel)（\(isBoost ? "加速" : multiplier < 1 ? "精密・減速" : "変化なし")）" }
 
-    /// 初期値（どちらも OFF）: 右⌥ で 2 倍に加速、右⇧ で 0.4 倍に減速。
+    /// 加速の既定の倍率（v0.5.1 で 2.0 から 1.5 に。新しいルール・倍率の無い保存値に使う）
+    public static let defaultBoost: Double = 1.5
+
+    /// 初期値（どちらも OFF）: 右⌥ で 1.5 倍に加速、右⇧ で 0.4 倍に減速。
     public static func defaults() -> [CursorSpeedRule] {
-        [CursorSpeedRule(keyCode: KeyCode.rightOption, multiplier: 2.0),
+        [CursorSpeedRule(keyCode: KeyCode.rightOption, multiplier: defaultBoost),
          CursorSpeedRule(keyCode: KeyCode.rightShift, multiplier: 0.4)]
     }
 
@@ -213,105 +217,144 @@ public enum CursorKeyCapture {
     }
 }
 
-// MARK: - v0.5: 押下中のカーソル位置の追跡（MacBook 実機で効かなかった問題の修正）
+// MARK: - v0.5.1: 押下中のカーソル位置の追跡（加速の暴走・減速で止まる問題の根本修正）
 //
-// v0.4 の CursorMath.target は「前回置いた位置 + delta」と OS が動かした後の位置（event.location）が 1pt 以内で一致したときだけ
-// 倍率を掛けていた。実機では次の理由でほぼ毎回一致せず、倍率が掛からなかった（= 効かない）:
-// 1. CGWarpMouseCursorPosition の直後は、ハードウェアの移動が約 0.25 秒抑制される（ワープのたびにカーソルが止まり、
-//    抑制中に届いたイベントの位置は前回置いた位置と合わない）
-// 2. イベントはワープより前に計算済みのものが列に並んでいる（その位置はワープ前の位置が基準）
-// 3. トラックパッドは移動量（delta）が整数に丸められ、位置は小数で動く（ゆっくり動かすと delta が 0 のまま位置だけ動く）
-// v0.5 では、毎回の移動量を「ワープ後の位置が基準」「ワープ前の位置が基準」の2通りで求め、delta に近いほうを使う
-// （どちらとも合わなければ delta を使う）。カーソルが大きく飛んだときだけ測り直す。ワープの後は
-// CGAssociateMouseAndMouseCursorPosition(1) で抑制を解く（呼び出し側）。
+// v0.5 の追跡は、イベントの位置（event.location）と移動量（mouseEventDeltaX/Y）から「OS が動かした量」を推定していた。
+// 実機ではこれが自分のワープの結果を拾い直すフィードバックになっていた（docs/v0.5.1-report.md）:
+// 1. ワープの直後のイベントの移動量には、ワープで跳ばした距離が含まれる（SDL などが補正している macOS の挙動）。
+//    v0.5 は「ワープ前の位置が基準」の候補（location − 前回の生の位置）がこの移動量とぴったり一致するので、そちらを選び、
+//    実際の手の動き h ではなく h + (前回ワープで足した量) に倍率を掛けていた。足した量が次の移動量に入って、
+//    移動量_{k+1} = 倍率 × 移動量_k の漸化式になり、2.0x は 1 イベントごとに 2 倍に暴走、0.6x は 0 に縮んで止まった
+// 2. CGWarpMouseCursorPosition は小数の位置を切り捨てる（macOS 27 実機で確認: 907.75 → 907）。0.6x で 1pt ずつ動かすと
+//    置きたい位置 +0.6 が切り捨てで元の位置に戻り、次の推定も 1 未満になって、右・下向きは 1pt も進まなかった
+//
+// v0.5.1 は、手の動きを「今の本物のカーソル位置 − 前回置いた後に読み直した本物の位置」で測る。読み直した位置は自分の
+// ワープを含んだ後の値なので、ワープした距離がもう一度足されることは無い（フィードバックの経路が無い）。
+// 倍率を掛けた位置は小数のまま仮想の位置（virtual）に積み上げ、カーソルはそれを丸めた整数の位置に置く（切り捨てで
+// 引き戻されても仮想の位置は失われない）。イベントの位置・移動量は推定に使わない（移動量は飛びの判定の目安だけ）。
 
 /// 押している間のカーソルの位置を追跡し、倍率を掛けた位置を返す（純粋なロジック。座標はグローバル座標＝左上原点）。
 public struct CursorBoostTracker: Sendable, Equatable {
-    /// この押下中に前回カーソルを置いた位置
-    public private(set) var lastTarget: CGPoint?
-    /// 前回のイベントの、OS が動かした後の位置（書き換える前）
-    public private(set) var lastRaw: CGPoint?
+    /// 倍率を掛けた仮想の位置（小数を保つ。手の動きの合計 × 倍率だけで決まる）
+    public private(set) var virtual: CGPoint?
+    /// 手の動きを測る基準（本物のカーソル位置。前回のイベントで読んだ位置か、置いた後に読み直した位置）
+    public private(set) var base: CGPoint?
     /// 押し始める前に観測したカーソルの位置（押下中の最初のイベントの基準。v0.5 第1回レビュー 中3）
     public private(set) var anchor: CGPoint?
-    /// 直前のイベントで実際に動かした量（アプリに渡す移動量。画面の端で止めた分を含めて実際の補正結果と揃える）
+    /// 直前のイベントでアプリに渡した移動量（整数。前回アプリに渡した整数の位置からの差。v0.5.1 第1回レビュー 中）
     public private(set) var lastApplied: CGVector = .zero
+    /// 前回アプリに渡した位置（整数に丸めたもの）。移動量はここからの差で決める（イベントの位置と移動量の合計を揃える）
+    public private(set) var delivered: CGPoint?
+
+    /// 1回のイベントの処理結果
+    public struct Step: Equatable, Sendable {
+        /// カーソルを置く位置（整数の点）。nil なら置かない（カーソルはすでにその位置にある）
+        public var warp: CGPoint?
+        /// アプリに渡すイベントの位置（置いた位置、置かないなら今のカーソルの位置）
+        public var location: CGPoint
+        /// アプリに渡す移動量（前回アプリに渡した整数の位置から、今回の位置を丸めた整数の位置までの差）。
+        /// mouseEventDeltaX/Y は整数のフィールドなので、仮想の位置の小数の差（×0.6 なら 0.6）を書くと毎回 0 に切り捨てられ、
+        /// 移動量を使うアプリ（ドラッグ）が止まる（v0.5.1 第1回レビュー 中）。整数の差なら合計がイベントの位置の移動と一致する
+        public var applied: CGVector
+    }
 
     public init() {}
 
-    /// 押下が終わった・倍率が変わった・停止した・ディスプレイが変わった（次のイベントから測り直す）
+    /// 押下が終わった・停止した・ディスプレイが変わった・ワープに失敗した（次のイベントから測り直す。基準も捨てる）
     public mutating func reset() {
-        lastTarget = nil
-        lastRaw = nil
+        virtual = nil
+        base = nil
         anchor = nil
         lastApplied = .zero
+        delivered = nil
     }
 
-    /// 押下の区切り（押し始め・離した・倍率が変わった）。最後に置いた位置（無ければ最後に観測した位置）を次の基準にして、
-    /// 押下中の追跡だけを捨てる（ディスプレイの変更・ワープの失敗では reset を使い、基準も捨てる）。
+    /// 押下の区切り（押し始め・離した・倍率が変わった）。最後に測った本物の位置を次の基準にして、押下中の追跡だけを捨てる。
     public mutating func rebase() {
-        anchor = lastTarget ?? lastRaw ?? anchor
-        lastTarget = nil
-        lastRaw = nil
+        anchor = base ?? anchor
+        virtual = nil
+        base = nil
         lastApplied = .zero
+        delivered = nil
     }
 
     /// 押し始める前に観測した位置を基準にする（押下中でないときに届いた移動イベントの位置）。押下中は変えない。
     public mutating func observe(_ location: CGPoint) {
-        guard lastTarget == nil, location.x.isFinite, location.y.isFinite else { return }
+        guard base == nil, location.x.isFinite, location.y.isFinite else { return }
         anchor = location
     }
 
-    /// delta と実際の移動量の食い違いをどこまで許すか（整数への丸め・加速のずれ）
-    static func tolerance(_ delta: CGVector) -> CGFloat { 2 + 0.25 * max(abs(delta.dx), abs(delta.dy)) }
-
-    /// カーソルが飛んだ（ほかのアプリのワープ・ディスプレイの変更など）とみなす距離
+    /// カーソルが飛んだ（ほかのアプリのワープ・ディスプレイの変更など）とみなす距離（1 イベントの手の動き）
     static func jumpDistance(_ delta: CGVector, multiplier: Double) -> CGFloat {
-        64 + 3 * CGFloat(max(multiplier, 1)) * max(abs(delta.dx), abs(delta.dy))
+        let d = delta.dx.isFinite && delta.dy.isFinite ? max(abs(delta.dx), abs(delta.dy)) : 0
+        return 64 + 3 * CGFloat(max(multiplier, 1)) * d
     }
 
-    /// 1回の移動のイベントを処理する。置く位置を返す。nil ならこのイベントは調整しない（OS の位置のまま）。
+    /// 1回の移動のイベントを処理する。cursor は今の本物のカーソル位置（イベントの位置ではない。列に並んでいた古いイベントでも
+    /// 今の位置を使うので、手の動きを二度数えたり取りこぼしたりしない）。delta はイベントの移動量（飛びの判定の目安だけ）。
+    /// nil ならこのイベントは調整しない（OS の位置のまま）。
     ///
-    /// 押し始めの基準は、押す前に観測した位置（anchor）。OS が画面の端で位置を切り詰めていても、基準 + 移動量 × 倍率を
-    /// 画面の中に収めるので逆向きには動かない。基準が無いときは、最初のイベントで基準を決めるだけで調整しない。
+    /// 押し始めの基準は、押す前に観測した位置（anchor）。基準が無いときは、最初のイベントで基準を決めるだけで調整しない。
     /// 画面の外へ出る移動は、移動の線分が通る接続面の先に別のディスプレイがあるときだけ移る（段違いの配置で跳ばない）。
-    public mutating func next(location: CGPoint, delta: CGVector, multiplier: Double, displays: [CGRect]) -> CGPoint? {
+    public mutating func next(cursor: CGPoint, delta: CGVector, multiplier: Double, displays: [CGRect]) -> Step? {
         let m = CursorSpeedRule.clamp(multiplier)
-        guard m != 1, delta.dx.isFinite, delta.dy.isFinite, location.x.isFinite, location.y.isFinite else {
+        guard m != 1, cursor.x.isFinite, cursor.y.isFinite else {
             reset()
             return nil
         }
-        defer { lastRaw = location }
-        if lastTarget == nil {
+        if base == nil {
             guard let anchor else {
-                lastTarget = location // 基準だけを決める（このイベントは OS の位置のまま）
-                lastApplied = delta
+                restart(at: cursor) // 基準だけを決める（このイベントは OS の位置のまま）
                 return nil
             }
-            lastTarget = anchor
-            lastRaw = anchor
+            base = anchor
+            virtual = anchor
+            delivered = Self.integral(anchor) // 押す前の最後のイベントでアプリに渡った位置
         }
-        guard let base = lastTarget, let raw = lastRaw else { return nil }
-        guard let move = Self.movement(location: location, raw: raw, target: base, delta: delta, multiplier: m) else {
-            lastTarget = location // 飛んだ位置から測り直す（このイベントは OS の位置のまま）
-            lastApplied = delta
+        guard let b = base, let v0 = virtual else { return nil }
+        // 手の動き（前回測った・置いた後に読み直した本物の位置からの差）。自分のワープは基準に含まれているので数えない
+        let hand = CGVector(dx: cursor.x - b.x, dy: cursor.y - b.y)
+        if max(abs(hand.dx), abs(hand.dy)) > Self.jumpDistance(delta, multiplier: m) {
+            restart(at: cursor) // 飛んだ位置から測り直す（このイベントは OS の位置のまま）
             return nil
         }
-        let t = CursorMath.move(from: base, to: CGPoint(x: base.x + move.dx * CGFloat(m), y: base.y + move.dy * CGFloat(m)), displays: displays)
-        lastApplied = CGVector(dx: t.x - base.x, dy: t.y - base.y)
-        lastTarget = t
-        return t
+        let v1 = CursorMath.move(from: v0, to: CGPoint(x: v0.x + hand.dx * CGFloat(m), y: v0.y + hand.dy * CGFloat(m)), displays: displays)
+        virtual = v1
+        // ワープは小数を切り捨てるので、こちらで丸めた整数の位置に置く（仮想の位置の小数は保つ）
+        let place = Self.integral(v1)
+        if abs(place.x - cursor.x) < 0.5, abs(place.y - cursor.y) < 0.5 {
+            base = cursor // すでにその位置にある（ワープしない。不要なワープでイベントの流れを乱さない）
+            return deliver(Step(warp: nil, location: cursor, applied: .zero))
+        }
+        base = place // 置いた後に読み直した位置で placed(actual:) が上書きする
+        return deliver(Step(warp: place, location: place, applied: .zero))
     }
 
-    /// このイベントで OS が動かした量。ワープ後の位置（target）が基準か、ワープ前の位置（raw）が基準かを delta で見分ける。
-    /// どちらとも合わない（画面の端で OS が位置を切り詰めた）なら delta。カーソルが飛んだなら nil。
-    static func movement(location: CGPoint, raw: CGPoint, target: CGPoint, delta: CGVector, multiplier: Double) -> CGVector? {
-        let candidates = [CGVector(dx: location.x - target.x, dy: location.y - target.y),
-                          CGVector(dx: location.x - raw.x, dy: location.y - raw.y)]
-        func gap(_ v: CGVector) -> CGFloat { max(abs(v.dx - delta.dx), abs(v.dy - delta.dy)) }
-        if let best = candidates.min(by: { gap($0) < gap($1) }), gap(best) <= tolerance(delta) { return best }
-        let far = jumpDistance(delta, multiplier: multiplier)
-        if candidates.allSatisfy({ max(abs($0.dx), abs($0.dy)) > far }) { return nil }
-        return delta
+    /// アプリに渡す移動量を、前回アプリに渡した整数の位置からの差にする（合計がイベントの位置の移動と一致する）
+    private mutating func deliver(_ step: Step) -> Step {
+        var s = step
+        let now = Self.integral(step.location)
+        let prev = delivered ?? now
+        s.applied = CGVector(dx: now.x - prev.x, dy: now.y - prev.y)
+        delivered = now
+        lastApplied = s.applied
+        return s
+    }
+
+    static func integral(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x.rounded(), y: p.y.rounded()) }
+
+    /// カーソルを置いた後に読み直した本物の位置（ワープの丸め・置いた直後の手の動きを含む）。次の手の動きはここから測る。
+    /// actual が nil（読めなかった）なら、置いた位置を基準のままにする。
+    public mutating func placed(actual: CGPoint?) {
+        guard base != nil, let actual, actual.x.isFinite, actual.y.isFinite else { return }
+        base = actual
+    }
+
+    private mutating func restart(at p: CGPoint) {
+        base = p
+        virtual = p
+        lastApplied = .zero
+        delivered = Self.integral(p) // このイベントは OS の位置のまま（アプリにはこの位置が渡る）
     }
 }
 

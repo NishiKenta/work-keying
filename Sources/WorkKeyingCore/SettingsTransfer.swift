@@ -11,8 +11,9 @@ public struct SettingsExport: Codable, Equatable, Sendable {
     public static let formatID = "work-keying.settings-export"
     /// 2 は v0.4 の項目（押し方・アプリの範囲・アプリの巡回）を使うルールを含むファイル（v0.3 までの版では読まない）。
     /// 3 は v0.5 の項目（複数キーの送出・スニペットフォルダを開く操作）を使うルールを含むファイル（v0.4 までの版では読まない）。
+    /// 4 は v0.5.1 の操作（コピー・ペースト・カット・ミッションコントロール）を使うルールを含むファイル（v0.5.0 までの版では読まない）。
     /// 使っていない項目の分だけ低い番号で書く（スニペットフォルダだけなら v0.4 でも読める。フォルダの分けは無視される）。
-    public static let currentFormatVersion = 3
+    public static let currentFormatVersion = 4
     public static let baseFormatVersion = 1
 
     public var format: String
@@ -27,7 +28,8 @@ public struct SettingsExport: Codable, Equatable, Sendable {
 
     public init(appVersion: String, exportedAt: Date, bindings: [ShortcutBinding], snippets: [Snippet], snippetFolders: [SnippetFolder]? = nil) {
         format = Self.formatID
-        formatVersion = bindings.contains(where: \.usesV05Features) ? 3 : bindings.contains(where: \.usesV04Features) ? 2 : Self.baseFormatVersion
+        formatVersion = bindings.contains(where: \.usesV051Features) ? 4
+            : bindings.contains(where: \.usesV05Features) ? 3 : bindings.contains(where: \.usesV04Features) ? 2 : Self.baseFormatVersion
         self.appVersion = appVersion
         self.exportedAt = exportedAt
         self.bindings = bindings

@@ -87,8 +87,12 @@ struct ShortcutsPane: View {
             Section {
                 HStack(spacing: 10) {
                     Menu {
-                        ForEach(ShortcutAction.Kind.addable, id: \.self) { kind in
-                            Button { addRule(kind) } label: { Label(kind.label, systemImage: kind.symbol) }
+                        ForEach(ShortcutAction.Kind.addableGroups, id: \.title) { group in
+                            Section(group.title) {
+                                ForEach(group.kinds, id: \.self) { kind in
+                                    Button { addRule(kind) } label: { Label(kind.label, systemImage: kind.symbol) }
+                                }
+                            }
                         }
                     } label: {
                         Label("ルールを追加", systemImage: "plus.circle.fill")
@@ -181,8 +185,16 @@ struct ShortcutsPane: View {
 
 extension ShortcutAction.Kind {
     /// 「ルールを追加」に出す操作（v0.1 の音声入力トグルは voiceInput に統合したので出さない）
-    static let addable: [ShortcutAction.Kind] = [.activateApp, .cycleApps, .voiceInput, .sendKeys, .openURL, .expandSnippet, .showPanel,
-                                                 .openSnippetFolder, .screenshotToClipboard]
+    static var addable: [ShortcutAction.Kind] { addableGroups.flatMap(\.kinds) }
+
+    /// 「ルールを追加」・操作の選択に出す分類（v0.5.1 で編集〔コピー・ペースト・カット〕とミッションコントロールを追加）
+    static let addableGroups: [(title: String, kinds: [ShortcutAction.Kind])] = [
+        ("アプリ・ウィンドウ", [.activateApp, .cycleApps, .missionControl]),
+        ("編集（コピー・ペースト・カット）", [.copy, .paste, .cut]),
+        ("キー送出・音声入力", [.voiceInput, .sendKeys]),
+        ("クリップボード履歴・スニペット", [.showPanel, .expandSnippet, .openSnippetFolder]),
+        ("その他", [.openURL, .screenshotToClipboard]),
+    ]
 
     var tint: Color {
         switch self {
@@ -196,6 +208,8 @@ extension ShortcutAction.Kind {
         case .screenshotToClipboard: return .pink
         case .toggleDictation: return .red
         case .expandSnippet: return .purple
+        case .copy, .paste, .cut: return .mint
+        case .missionControl: return .gray
         }
     }
 }
@@ -351,7 +365,15 @@ struct BindingEditor: View {
                         ForEach(TriggerStyle.allCases, id: \.self) { t in Text(t.label).tag(t) }
                     }
                     Picker("操作", selection: kindBinding) {
-                        ForEach(kinds, id: \.self) { k in Label(k.label, systemImage: k.symbol).tag(k) }
+                        ForEach(ShortcutAction.Kind.addableGroups, id: \.title) { group in
+                            Section(group.title) {
+                                ForEach(group.kinds, id: \.self) { k in Label(k.label, systemImage: k.symbol).tag(k) }
+                            }
+                        }
+                        if draft.value.action.kind == .toggleDictation {
+                            Label(ShortcutAction.Kind.toggleDictation.label, systemImage: ShortcutAction.Kind.toggleDictation.symbol)
+                                .tag(ShortcutAction.Kind.toggleDictation)
+                        }
                     }
                 } footer: {
                     Text(draft.value.trigger == .single
@@ -391,10 +413,6 @@ struct BindingEditor: View {
     private var failure: String? {
         guard draft.value.combo == original.combo else { return nil }
         return MainActor.assumeIsolated { HotKeyCenter.shared.failures[original.id] }
-    }
-
-    private var kinds: [ShortcutAction.Kind] {
-        draft.value.action.kind == .toggleDictation ? ShortcutAction.Kind.addable + [.toggleDictation] : ShortcutAction.Kind.addable
     }
 
     private var kindBinding: Binding<ShortcutAction.Kind> {
@@ -485,6 +503,21 @@ struct ActionFields: View {
             Section { Text("クリップボード履歴とスニペットのパネルを開きます（もう一度押すと閉じます）。").footnote() }
         case .screenshotToClipboard:
             Section { Text("範囲を選んでスクリーンショットを撮り、クリップボードへ入れます（macOS の screencapture）。").footnote() }
+        case .copy, .cut:
+            Section {
+                Text("前面のアプリへ \(action.editCombo?.displayString ?? "") を送り、選んでいるものを\(action == .copy ? "コピー" : "カット")します（アクセシビリティ権限が必要）。一時停止・素通しの間は送りません。")
+                    .footnote()
+            }
+        case .paste:
+            Section {
+                Text("前面のアプリへ ⌘V を送り、クリップボードの内容を貼り付けます（アクセシビリティ権限が必要）。⌘V は手動の貼り付け用に予約しているため「ショートカットを送る」からは送れませんが、この操作はペースト専用の経路で送ります。一時停止・素通しの間は送りません。")
+                    .footnote()
+            }
+        case .missionControl:
+            Section {
+                Text("ミッションコントロールを開きます（もう一度押すと閉じます）。macOS の ⌃↑ ショートカットを変更・無効にしていても動くよう、Mission Control.app を直接起動します。")
+                    .footnote()
+            }
         }
     }
 

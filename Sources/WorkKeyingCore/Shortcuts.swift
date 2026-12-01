@@ -62,6 +62,8 @@ public enum KeyCode {
     public static let pageDown: UInt32 = 0x79
     public static let space: UInt32 = 0x31
     public static let v: UInt32 = 0x09
+    public static let c: UInt32 = 0x08
+    public static let x: UInt32 = 0x07
     public static let escape: UInt32 = 0x35
     public static let jisEisu: UInt32 = 0x66
     public static let jisKana: UInt32 = 0x68
@@ -200,9 +202,19 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
     case sendKeySequence([KeyCombo])
     /// パネルを指定したスニペットフォルダのタブで開く（v0.5）
     case openSnippetFolder(id: UUID)
+    /// コピー（前面のアプリへ ⌘C を送る。v0.5.1）
+    case copy
+    /// ペースト（前面のアプリへ ⌘V を送る。v0.5.1）。⌘V は予約キーなので「キーを送る」からは送れないが、この専用の操作は
+    /// 利用者が明示的に選んだ貼り付けとして、パネルの「選んだら即ペースト」と同じ専用の経路で送る
+    case paste
+    /// カット（前面のアプリへ ⌘X を送る。v0.5.1）
+    case cut
+    /// ミッションコントロールを開く（Mission Control.app を起動する。v0.5.1）
+    case missionControl
 
     public enum Kind: String, CaseIterable, Sendable {
         case showPanel, openSnippetFolder, voiceInput, activateApp, cycleApps, openURL, sendKeys, screenshotToClipboard, toggleDictation, expandSnippet
+        case copy, paste, cut, missionControl
 
         public var label: String {
             switch self {
@@ -216,6 +228,10 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
             case .screenshotToClipboard: return "範囲スクショ → クリップボード"
             case .toggleDictation: return "音声入力 ON/OFF（macOS）"
             case .expandSnippet: return "スニペットをコピー"
+            case .copy: return "コピー（⌘C）"
+            case .paste: return "ペースト（⌘V）"
+            case .cut: return "カット（⌘X）"
+            case .missionControl: return "ミッションコントロールを開く"
             }
         }
 
@@ -231,6 +247,10 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
             case .screenshotToClipboard: return "camera.viewfinder"
             case .toggleDictation: return "mic"
             case .expandSnippet: return "text.badge.plus"
+            case .copy: return "doc.on.doc"
+            case .paste: return "doc.on.clipboard"
+            case .cut: return "scissors"
+            case .missionControl: return "rectangle.3.group"
             }
         }
     }
@@ -247,6 +267,21 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .sendKeys, .sendKeySequence: return .sendKeys
         case .cycleApps: return .cycleApps
         case .openSnippetFolder: return .openSnippetFolder
+        case .copy: return .copy
+        case .paste: return .paste
+        case .cut: return .cut
+        case .missionControl: return .missionControl
+        }
+    }
+
+    /// 編集の操作（コピー・ペースト・カット）が送るキー（v0.5.1）。ほかの操作は nil。
+    /// sentCombos には入れない（ペーストの ⌘V は予約キーで、「キーを送る」の検証・取り込みの規則とは別に扱う）。
+    public var editCombo: KeyCombo? {
+        switch self {
+        case .copy: return KeyCombo(keyCode: KeyCode.c, modifiers: KeyCombo.cmd)
+        case .paste: return KeyCombo(keyCode: KeyCode.v, modifiers: KeyCombo.cmd)
+        case .cut: return KeyCombo(keyCode: KeyCode.x, modifiers: KeyCombo.cmd)
+        default: return nil
         }
     }
 
@@ -289,6 +324,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
     private enum CaseKey: String, CodingKey {
         case showPanel, activateApp, screenshotToClipboard, toggleDictation, expandSnippet, voiceInput, openURL, sendKeys, cycleApps
         case sendKeySequence, openSnippetFolder
+        case copy, paste, cut, missionControl
     }
     private enum AppKeys: String, CodingKey { case bundleID, name, path }
     private enum SnippetKeys: String, CodingKey { case id }
@@ -304,6 +340,10 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .showPanel: self = .showPanel
         case .screenshotToClipboard: self = .screenshotToClipboard
         case .toggleDictation: self = .toggleDictation
+        case .copy: self = .copy
+        case .paste: self = .paste
+        case .cut: self = .cut
+        case .missionControl: self = .missionControl
         case .activateApp:
             let a = try c.nestedContainer(keyedBy: AppKeys.self, forKey: .activateApp)
             self = .activateApp(bundleID: try a.decode(String.self, forKey: .bundleID), name: try a.decode(String.self, forKey: .name),
@@ -333,6 +373,10 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .showPanel: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .showPanel)
         case .screenshotToClipboard: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .screenshotToClipboard)
         case .toggleDictation: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .toggleDictation)
+        case .copy: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .copy)
+        case .paste: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .paste)
+        case .cut: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .cut)
+        case .missionControl: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .missionControl)
         case .activateApp(let id, let name, let path):
             var a = c.nestedContainer(keyedBy: AppKeys.self, forKey: .activateApp)
             try a.encode(id, forKey: .bundleID)
@@ -391,6 +435,10 @@ public extension ShortcutAction.Kind {
         case .screenshotToClipboard: return .screenshotToClipboard
         case .toggleDictation: return .toggleDictation
         case .expandSnippet: return snippets.first.map { .expandSnippet(id: $0.id) } ?? .showPanel
+        case .copy: return .copy
+        case .paste: return .paste
+        case .cut: return .cut
+        case .missionControl: return .missionControl
         }
     }
 }
@@ -448,6 +496,14 @@ public struct ShortcutBinding: Codable, Identifiable, Hashable, Sendable {
         if trigger != .single || !scope.isAll { return true }
         if case .cycleApps = action { return true }
         return false
+    }
+
+    /// v0.5.0 までの版では読めない項目（コピー・ペースト・カット・ミッションコントロールの操作）を使っているか（v0.5.1）。
+    public var usesV051Features: Bool {
+        switch action {
+        case .copy, .paste, .cut, .missionControl: return true
+        default: return false
+        }
     }
 
     /// v0.4 までの版では読めない項目（複数キーの送出・スニペットフォルダを開く）を使っているか（v0.5）。

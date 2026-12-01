@@ -148,6 +148,10 @@ public extension ShortcutAction {
         case .sendKeySequence(let k): return k.map(\.displayString).joined(separator: "→")
         case .cycleApps(let c): return c.apps.isEmpty ? "巡回" : "巡回 \(c.apps.count)"
         case .openSnippetFolder: return "フォルダ"
+        case .copy: return "コピー"
+        case .paste: return "ペースト"
+        case .cut: return "カット"
+        case .missionControl: return "Mission Control"
         }
     }
 }

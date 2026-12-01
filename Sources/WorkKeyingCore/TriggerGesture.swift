@@ -191,6 +191,19 @@ public enum PassThroughPolicy {
     }
 }
 
+/// コピー・ペースト・カットの送り先（v0.5.1 第1回レビュー 高）。
+///
+/// 送り先は、ダブルタップ・長押しなら押下の宛先（origin）、単押しなら発動した時点のキー入力の受け取り先。送る直前の
+/// 受け取り先（currentTarget）がそれと違えば送らない（nil）。送るときはこのプロセスにだけ直接届ける（CGEvent.postToPid）ので、
+/// 照合の後に前面が変わっても、クリップボードの内容が別のアプリに入ったり、別のアプリの選択がカットされたりしない。
+public enum EditCommandPolicy {
+    public static func target(origin: Int32?, currentTarget: Int32?) -> Int32? {
+        guard let current = currentTarget, current > 0 else { return nil }
+        if let origin, origin > 0 { return origin == current ? origin : nil }
+        return current
+    }
+}
+
 /// 発動してよいか（v0.5 第2回レビュー 重大1）。
 ///
 /// - 単押し（Carbon のホットキー）は押した瞬間に発動するので、範囲だけを確かめる（登録の範囲と同じ前面のアプリで判定する）

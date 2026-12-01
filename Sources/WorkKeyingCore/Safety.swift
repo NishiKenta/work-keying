@@ -28,6 +28,14 @@ public struct ActionDebouncer: Sendable {
 
 // MARK: - 合成キーとホットキーの衝突
 
+public extension ShortcutAction {
+    /// 合成で送るキーのうち、同じキーのホットキーの再発火を防ぐ対象（v0.5.1）。キーを送る操作の sentCombos に、コピー・カットの
+    /// ⌘C・⌘X を足したもの。ペーストの ⌘V は予約キーとして、送る操作の有無にかかわらず常に塞いでいる（reservedCombos）。
+    var refireCombos: [KeyCombo] {
+        sentCombos + [editCombo].compactMap { $0 }.filter { !ShortcutValidator.isReserved($0) }
+    }
+}
+
 public extension ShortcutValidator {
     /// 手動の貼り付けに使う ⌘V。コピー後に「⌘V で貼り付け」と案内するので、グローバル登録にも音声入力の送出にも使わない。
     static let manualPasteCombo = KeyCombo(keyCode: KeyCode.v, modifiers: KeyCombo.cmd)
@@ -39,7 +47,7 @@ public extension ShortcutValidator {
     /// キーを送る割り当てのうち、トリガー・送出キーとも有効で、同じキーの重複でも負けていない（登録されうる）もの。
     /// 合成キーとの衝突そのものは含めない（送出ルール同士で循環しないように）。
     static func isEligibleSender(_ b: ShortcutBinding, in bindings: [ShortcutBinding]) -> Bool {
-        let sent = b.action.sentCombos
+        let sent = b.action.refireCombos
         guard b.enabled, !sent.isEmpty, sent.count <= KeySequence.maxKeys, !isReserved(b.combo), !b.combo.isModifierKeyOnly,
               !sent.contains(where: isReserved), !sent.contains(b.combo) else { return false }
         if case .voiceInput(let v) = b.action, v.method == .activateApp { return false }
@@ -53,7 +61,7 @@ public extension ShortcutValidator {
         if case .combo(let c) = dictation { blocked.insert(c) }
         // ショートカット送出・音声入力アプリ用に送るキー（送ったキーで別の割り当てが発火しないように）。
         // 実際に登録される送出ルールの送出キーだけを数える（登録されないルールが、正常な別ルールを無効にしないように）
-        for b in bindings where isEligibleSender(b, in: bindings) { blocked.formUnion(b.action.sentCombos) }
+        for b in bindings where isEligibleSender(b, in: bindings) { blocked.formUnion(b.action.refireCombos) }
         if commandKanaSwitch {
             blocked.insert(KeyCombo(keyCode: KeyCode.jisEisu))
             blocked.insert(KeyCombo(keyCode: KeyCode.jisKana))

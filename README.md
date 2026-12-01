@@ -4,7 +4,18 @@
 
 ![パネル](docs/screenshots/panel.png)
 
-> **English summary** — Work Keying is a menu-bar utility for macOS 14+ that combines a Spotlight-style clipboard history, text snippets, and fully customizable global shortcuts. v0.3 adds a Liquid Glass UI on macOS 26+ (with a material fallback on older systems), an Arc-style command bar with type filters (All / Text / Images / Pinned / Snippets), `⌘1–9` instant copy and `⇧↩` plain-text copy, snippets with tags and variables (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`), a visual numeric-keypad keymap, JSON export/import of rules and snippets (validated; `⌘V` rules are dropped and custom URL schemes are never auto-approved), a focus-safe glass HUD, and a 3-step onboarding. v0.4 adds an app-cycling action (press one shortcut to bring 2–8 apps to the front in turn, with a Liquid Glass icon HUD at the top center of the screen that springs the highlight to the current app and marks the next one), a hold-to-change cursor speed modifier (e.g. hold Right Option for 2× or Right Shift for 0.4×; it never touches the system tracking speed — only mouse-move deltas are scaled while the key is held, clamped to the displays), conflict avoidance with other apps (double-tap / long-press triggers that pass a single press through to the frontmost app, per-app enable/exclude lists that unregister the hotkey while an excluded app is frontmost, gentle hints for keys commonly used by macOS or apps such as Claude Desktop or Raycast, clear messages when macOS refuses a hotkey, and a 5-minute pass-through from the menu bar), and a generic voice-input action for Typeless, Aqua Voice, Superwhisper, macOS Dictation or any app. Shortcuts can be triggered by any key combination including external numeric keypad keys (shown as `⇧Num1`, distinct from `⇧1`) and can open the clipboard panel, invoke a voice-input app such as Aqua Voice (send Fn / any key, tap or hold-to-talk, or bring the app to front), launch or focus an app, open a URL (dangerous schemes such as `file:` and `javascript:` are blocked), or send a key combination (`⌘V` is reserved and never sent). Apple Silicon (arm64) only. Builds are ad-hoc signed, not notarized — see “初回起動” below for how to open it the first time (right-click → Open, or `xattr -cr`). MIT License.
+> **English summary** — Work Keying is a menu-bar utility for macOS 14+ that combines a Spotlight-style clipboard history, text snippets, and fully customizable global shortcuts. v0.3 adds a Liquid Glass UI on macOS 26+ (with a material fallback on older systems), an Arc-style command bar with type filters (All / Text / Images / Pinned / Snippets), `⌘1–9` instant copy and `⇧↩` plain-text copy, snippets with tags and variables (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`), a visual numeric-keypad keymap, JSON export/import of rules and snippets (validated; `⌘V` rules are dropped and custom URL schemes are never auto-approved), a focus-safe glass HUD, and a 3-step onboarding. v0.4 adds an app-cycling action (press one shortcut to bring 2–8 apps to the front in turn, with a Liquid Glass icon HUD at the top center of the screen that springs the highlight to the current app and marks the next one), a hold-to-change cursor speed modifier (e.g. hold Right Option for 1.5× or Right Shift for 0.4×, range 0.3–3.0 since v0.5.1; it never touches the system tracking speed — only mouse-move deltas are scaled while the key is held, clamped to the displays), conflict avoidance with other apps (double-tap / long-press triggers that pass a single press through to the frontmost app, per-app enable/exclude lists that unregister the hotkey while an excluded app is frontmost, gentle hints for keys commonly used by macOS or apps such as Claude Desktop or Raycast, clear messages when macOS refuses a hotkey, and a 5-minute pass-through from the menu bar), and a generic voice-input action for Typeless, Aqua Voice, Superwhisper, macOS Dictation or any app. Shortcuts can be triggered by any key combination including external numeric keypad keys (shown as `⇧Num1`, distinct from `⇧1`) and can open the clipboard panel, invoke a voice-input app such as Aqua Voice (send Fn / any key, tap or hold-to-talk, or bring the app to front), launch or focus an app, open a URL (dangerous schemes such as `file:` and `javascript:` are blocked), or send a key combination (`⌘V` is reserved and never sent by key-sending rules). v0.5.1 adds dedicated Copy / Paste / Cut actions (Paste uses the same marked, dedicated path as the panel's instant paste) and an Open Mission Control action, and fixes the cursor-speed feature that ran away at 2.0× and froze at 0.6× on real hardware. Apple Silicon (arm64) only. Builds are ad-hoc signed, not notarized — see “初回起動” below for how to open it the first time (right-click → Open, or `xattr -cr`). MIT License.
+
+## v0.5.1 の新機能・修正
+
+| 機能 | 内容 |
+|---|---|
+| **カーソル加速 / 減速の根本修正** | v0.5.0 の実機で、×2.0 が制御できないほど速く暴走し、×0.6 ではカーソルが動かなくなっていた問題を修正。原因は、イベントの位置・移動量から手の動きを推定していたため、自分のワープで跳ばした距離を次のイベントで拾い直すフィードバック（移動量が 1 イベントごとに倍率倍になる）と、ワープが小数を切り捨てて減速の小さな前進を毎回消していたこと。v0.5.1 は手の動きを「今の本物のカーソル位置 − 前回置いた後に読み直した位置」で測り、倍率を掛けた位置は小数のまま積み上げてから整数の位置に置く（1pt × 100 回で ×0.6 はちょうど 60pt、×2.0 はちょうど 200pt）。詳細は [docs/v0.5.1-report.md](docs/v0.5.1-report.md) |
+| **倍率の範囲と既定値** | 範囲を 0.3〜3.0 に（以前は 0.2〜4.0。範囲外の保存値は読み込みで収める）。加速の既定を ×1.5 に（以前は ×2.0） |
+| **コピー・ペースト・カット** | ルールの操作に「コピー（⌘C）」「ペースト（⌘V）」「カット（⌘X）」を追加（「＋ ルールを追加」の「編集」から 1 クリック）。`⌘V` は引き続き「ショートカットを送る」からは送れず、専用の「ペースト」操作だけがパネルの即ペーストと同じ専用の経路（合成の印付き）で送る。一時停止・素通しの間は送らない。⌘C・⌘X をトリガーにしたほかのルールは、送ったキーで発火しないよう無効になる |
+| **ミッションコントロールを開く** | ルールの操作に追加。macOS の `⌃↑` を変更・無効にしていても動くよう、`/System/Applications/Mission Control.app` を直接起動する |
+
+新しい操作（コピー・ペースト・カット・ミッションコントロール）を使うルールを書き出したファイルは形式 4 になり、v0.5.0 までの版では読み込めません。
 
 ## v0.5 の新機能・修正
 
@@ -63,7 +74,7 @@
 | メニューバー | SF Symbols のモノクロのアイコンで 通常 / 一時停止 / 素通し中 / 録音中（音声入力のキーを押し続けている間）を表示。メニューの「一時停止」でショートカットとクリップボードの取り込みを止める（再起動で解除。停止中も、コピーの機密判定だけは本文を読まずに続ける）。「ショートカットを 5 分間素通し」はショートカットだけを止め、キーを前面のアプリへそのまま届ける（5 分で自動的に戻る） |
 | ⌘ 空打ちで英数/かな | 設定 › 一般 で ON（既定 OFF） |
 
-`⌘V` は手動の貼り付けとパネルの「選んだら即ペースト」用に予約していて、トリガーにも送出キーにも使えません（v0.5 の自動ペーストはパネルで選んだときだけ、専用の経路で送ります）。
+`⌘V` は手動の貼り付けとパネルの「選んだら即ペースト」用に予約していて、トリガーにも送出キーにも使えません（v0.5 の自動ペーストはパネルで選んだときだけ、v0.5.1 の「ペースト」操作はそのルールを押したときだけ、専用の経路で送ります）。
 
 ### ショートカットで割り当てられる操作
 
@@ -73,6 +84,8 @@
 4. **アプリを起動 / 前面に** — `.app` を選ぶか、Bundle ID・アプリ名で指定（前面のときにもう一度押すと隠す）。Bundle ID を指定したときは、その ID のアプリだけを起動する。`.app` を選んだときは、同じ Bundle ID の別のコピーではなく、選んだ場所のアプリを起動する
 5. **URL を開く** — `https://` の Web ページ。アプリの URL スキーム（`obsidian://`・`mailto:` など）は、編集画面で開くアプリを確認して「このスキームを許可」を押したものだけ開く（許可は確認したアプリの Bundle ID とインストール先に結び付き、どちらかが変わったら許可し直すまで開かない。開くときは、確認したそのアプリを指定して開く）。`file:`・`javascript:`・`smb:` など危険なスキームは開かない
 6. **ショートカットを送る** — 任意のキーの組み合わせを前面のアプリへ送る
+7. **コピー / ペースト / カット**（v0.5.1） — 前面のアプリへ `⌘C` / `⌘V` / `⌘X` を送る（ペーストは専用の経路）
+8. **ミッションコントロールを開く**（v0.5.1） — Mission Control.app を直接起動する
 
 ほかに v0.1 からの「範囲スクショ → クリップボード」「スニペットをコピー」も使えます。どのルールも、押し方（単押し / ダブルタップ / 長押し）と有効にするアプリ（すべて / 除外 / 指定アプリだけ）を選べます（v0.4）。
 

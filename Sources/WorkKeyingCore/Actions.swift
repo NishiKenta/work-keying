@@ -420,6 +420,11 @@ public extension ShortcutValidator {
             }
         case .cycleApps(let cfg):
             out += cycleIssues(cfg)
+        case .copy, .paste, .cut:
+            // ペーストのトリガーが ⌘V なら上の予約キーのエラーになる。コピー・カットも、送るキーと同じトリガーは繰り返し発火する
+            if let c = b.action.editCombo, c == b.combo, !isReserved(c) {
+                out.append(.init(.error, "トリガーと同じキー（\(c.displayString)）は送れません（繰り返し発火するため）"))
+            }
         default: break
         }
         // アプリの範囲（v0.4）
@@ -455,7 +460,7 @@ public extension ShortcutValidator {
     /// 合成キーとの衝突の理由。どのルールが送るキーかを具体的に示す。
     /// 送る側のルールが別の理由で実行できなくても、再発火を防ぐため（送る側を直したときに輪にならないよう）無効のままにする。
     static func syntheticConflictMessage(for b: ShortcutBinding, in settings: AppSettings) -> String {
-        if let sender = settings.bindings.first(where: { $0.id != b.id && isEligibleSender($0, in: settings.bindings) && $0.action.sentCombos.contains(b.combo) }) {
+        if let sender = settings.bindings.first(where: { $0.id != b.id && isEligibleSender($0, in: settings.bindings) && $0.action.refireCombos.contains(b.combo) }) {
             // 送る側も合成キーとの衝突で無効か（isRunnable は使わない。送り合う輪で再帰しないように）
             let runnable = !syntheticConflicts(bindings: settings.bindings, dictation: settings.dictationTrigger,
                                                commandKanaSwitch: settings.commandKanaSwitch).contains(sender.id)

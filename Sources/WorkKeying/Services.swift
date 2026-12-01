@@ -301,8 +301,10 @@ enum KeySender {
     /// キーを1回押す（key-down + key-up）を、指定したプロセスにだけ届ける（CGEvent.postToPid）。
     /// HID のストリームには流さないので、送るまでに前面のアプリが変わっても、ほかのアプリには届かない
     /// （ダブルタップ・長押しの単押しの送り直し。v0.4 第2回レビュー 重大1）。両方のイベントを作れたときだけ送る。
-    fileprivate static func post(combo: KeyCombo, toPid pid: pid_t) -> Bool {
+    /// ⌘V（予約キー）は allowReserved のとき（ペースト専用の経路）だけ送る。
+    fileprivate static func post(combo: KeyCombo, toPid pid: pid_t, allowReserved: Bool = false) -> Bool {
         guard AXIsProcessTrusted(), pid > 0, !KeyCode.modifierKeys.contains(combo.keyCode) else { return false }
+        guard allowReserved || ShortcutValidator.sendRejection(combo) == nil else { return false }
         let src = CGEventSource(stateID: .combinedSessionState)
         let flags = cgFlags(fromCarbon: combo.modifiers)
         var events: [CGEvent] = []
@@ -350,6 +352,12 @@ enum KeySender {
         }
         for e in events { e.post(tap: .cghidEventTap) }
         return true
+    }
+
+    /// ショートカットの「ペースト」操作の ⌘V を、指定したプロセスにだけ届ける（v0.5.1 第1回レビュー 高。HID のストリームに
+    /// 流さないので、照合の後に前面が変わっても別のアプリには入らない）。合成の印を付ける。両方のイベントを作れたときだけ送る。
+    fileprivate static func postPaste(toPid pid: pid_t) -> Bool {
+        post(combo: InstantPaste.combo, toPid: pid, allowReserved: true)
     }
 
     /// 左 Control を1回押す（「Control キーを2回押す」の1回分。key-down + key-up）。
@@ -548,6 +556,18 @@ final class KeyOutput {
             }
             completion(.pasted)
         }
+    }
+
+    /// ショートカットの「ペースト」操作（v0.5.1）。利用者がその操作をルールに明示的に割り当てて押したときだけ、パネルの
+    /// 「選んだら即ペースト」と同じ専用の経路（KeySender.postPaste。合成の印付きで、Work Keying 自身のタップは取り込まない）で
+    /// ⌘V を送る。「キーを送る」（sendOnce）からは今までどおり ⌘V を送れない（予約のまま）。
+    /// 一時停止・素通し・学習・キーの記録の間（blocked）は送らない。同じキー（V）を押し続けている割り当てがあれば送らない。
+    /// 送り先は pid のプロセスだけ（postToPid。v0.5.1 第1回レビュー 高: 照合の後に前面が変わっても別のアプリに貼り付けない）。
+    func paste(blocked: Bool, toPid pid: pid_t) -> Outcome {
+        sequences.willSend(.newAction) // 新しい操作（実行中の複数キーの送出・貼り付けの待ちの残りは取り消す）
+        guard !blocked, pid > 0 else { return .failed }
+        if let held = held(sameKeyAs: InstantPaste.combo) { return .blocked(held) }
+        return KeySender.postPaste(toPid: pid) ? .sent : .failed
     }
 
     /// キーを1回押す（key-down + key-up）を、指定したプロセスにだけ届ける（単押しの送り直し）。
@@ -1282,5 +1302,35 @@ extension Result where Failure == URLActionPolicy.Rejection {
     var failureMessage: String? {
         if case .failure(let r) = self { return r.message }
         return nil
+    }
+}
+
+// MARK: - ミッションコントロール（v0.5.1）
+
+/// ミッションコントロールを開く。OS の ⌃↑ ショートカット（利用者が変更・無効化していることがある）は送らず、
+/// /System/Applications/Mission Control.app を直接起動する（起動するたびにミッションコントロールの表示が切り替わる）。
+@MainActor
+enum MissionControl {
+    static let bundleID = "com.apple.exposelauncher"
+    static let defaultURL = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
+
+    /// 起動する Mission Control.app の場所（標準の場所に無ければ Bundle ID で探す）
+    static var appURL: URL? {
+        if FileManager.default.fileExists(atPath: defaultURL.path) { return defaultURL }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+    }
+
+    static func open(onError: @escaping @MainActor @Sendable (String) -> Void) {
+        guard let url = appURL else {
+            onError("Mission Control.app が見つかりません")
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        config.addsToRecentItems = false
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
+            guard error != nil else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { onError("ミッションコントロールを開けませんでした") } }
+        }
     }
 }

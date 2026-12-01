@@ -401,6 +401,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .cycleApps(let cfg):
             panel.hide(animated: false)
             AppCycleService.cycle(bindingID: binding.id, config: cfg)
+        case .copy, .cut, .paste:
+            runEditCommand(binding, origin: origin)
+        case .missionControl:
+            MissionControl.open { error in Toast.show(error, symbol: "exclamationmark.triangle.fill") }
+        }
+    }
+
+    /// コピー・ペースト・カット（v0.5.1）。一時停止・素通しの間は送らない。
+    /// 送り先は、ダブルタップ・長押しなら押下の宛先（origin）、単押しなら今のキー入力の受け取り先。送る直前に今の受け取り先と
+    /// 照合し、違えば送らない。送るときはそのプロセスにだけ直接届ける（postToPid。v0.5.1 第1回レビュー 高: 照合の後に前面が
+    /// 変わっても、クリップボードの内容が別のアプリに入る・別のアプリの選択がカットされることがない）。
+    /// ⌘V は予約キーなので、ペーストだけはペースト専用の経路（KeyOutput.paste）で送る。
+    private func runEditCommand(_ binding: ShortcutBinding, origin: Int32?) {
+        guard let combo = binding.action.editCombo, !HotKeyCenter.shared.isBlocked else { return }
+        guard requireAccessibility("\(binding.action.kind.label)を送れません") else { return }
+        guard let pid = EditCommandPolicy.target(origin: origin, currentTarget: keyTargetPID()) else {
+            Toast.show("前面のアプリが変わったため、\(binding.action.kind.label)は送りませんでした", symbol: "arrow.uturn.right.circle")
+            return
+        }
+        if binding.action == .paste {
+            report(KeyOutput.shared.paste(blocked: HotKeyCenter.shared.isBlocked, toPid: pid), sending: combo)
+        } else {
+            report(KeyOutput.shared.sendOnce(combo, toPid: pid), sending: combo)
         }
     }
 

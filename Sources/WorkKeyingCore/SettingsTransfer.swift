@@ -9,7 +9,10 @@ import Foundation
 /// （ユーザー名を含むことがあり、ほかのマシンでは意味が無いため）、履歴・除外アプリなどのほかの設定。
 public struct SettingsExport: Codable, Equatable, Sendable {
     public static let formatID = "work-keying.settings-export"
-    public static let currentFormatVersion = 1
+    /// 2 は v0.4 の項目（押し方・アプリの範囲・アプリの巡回）を使うルールを含むファイル（v0.3 までの版では読まない）。
+    /// v0.4 の項目を使っていなければ 1 で書く（v0.3 でも読める）。
+    public static let currentFormatVersion = 2
+    public static let baseFormatVersion = 1
 
     public var format: String
     public var formatVersion: Int
@@ -21,7 +24,7 @@ public struct SettingsExport: Codable, Equatable, Sendable {
 
     public init(appVersion: String, exportedAt: Date, bindings: [ShortcutBinding], snippets: [Snippet]) {
         format = Self.formatID
-        formatVersion = Self.currentFormatVersion
+        formatVersion = bindings.contains(where: \.usesV04Features) ? Self.currentFormatVersion : Self.baseFormatVersion
         self.appVersion = appVersion
         self.exportedAt = exportedAt
         self.bindings = bindings
@@ -58,6 +61,10 @@ public enum SettingsTransfer {
         let bindings = settings.bindings.map { b -> ShortcutBinding in
             var b = b
             if case .activateApp(let id, let name, _) = b.action { b.action = .activateApp(bundleID: id, name: name, path: "") }
+            if case .cycleApps(var cfg) = b.action {
+                cfg.apps = cfg.apps.map { CycleApp(bundleID: $0.bundleID, name: $0.name) }
+                b.action = .cycleApps(cfg)
+            }
             return b
         }
         let e = SettingsExport(appVersion: appVersion, exportedAt: now, bindings: bindings, snippets: snippets)
@@ -253,7 +260,16 @@ public enum SettingsTransfer {
                 if v.appName.count > maxFieldLength || v.bundleID.count > maxFieldLength { return "音声入力のアプリ" }
             case .openURL(let u):
                 if u.count > URLActionPolicy.maxLength { return "URL" }
+            case .cycleApps(let cfg):
+                if cfg.apps.count > CycleAppsConfig.maxApps { return "巡回するアプリ（\(CycleAppsConfig.maxApps) 個まで）" }
+                if cfg.apps.contains(where: { $0.bundleID.count > maxFieldLength || $0.name.count > maxFieldLength || $0.path.count > maxFieldLength }) {
+                    return "巡回するアプリ"
+                }
             default: break
+            }
+            if b.scope.apps.count > AppScope.maxApps { return "有効にするアプリの範囲（\(AppScope.maxApps) 個まで）" }
+            if b.scope.apps.contains(where: { $0.bundleID.count > maxFieldLength || $0.name.count > maxFieldLength }) {
+                return "有効にするアプリの範囲"
             }
         }
         return nil
@@ -380,6 +396,13 @@ public enum SettingsTransfer {
                 if !path.isEmpty {
                     report.clearedAppPaths += 1
                     b.action = .activateApp(bundleID: id, name: name, path: "")
+                }
+            case .cycleApps(var cfg):
+                let withPath = cfg.apps.filter { !$0.path.isEmpty }.count
+                if withPath > 0 {
+                    report.clearedAppPaths += withPath
+                    cfg.apps = cfg.apps.map { CycleApp(bundleID: $0.bundleID, name: $0.name) }
+                    b.action = .cycleApps(cfg)
                 }
             case .openURL(let raw):
                 switch URLActionPolicy.validate(raw) {

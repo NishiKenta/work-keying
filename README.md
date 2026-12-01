@@ -1,12 +1,29 @@
 # Work Keying
 
-メニューバーに常駐する macOS 用の効率化アプリ。クリップボード履歴・スニペット・自由に組めるグローバルショートカット（外付けテンキー・Aqua Voice 対応）をひとつにまとめています。Swift + SwiftUI + AppKit 製で、Electron / WebView は使っていません。v0.3 から、macOS 26 以降では Apple 純正の Liquid Glass で表示します（macOS 15 以前はすりガラスの互換表示）。
+メニューバーに常駐する macOS 用の効率化アプリ。クリップボード履歴・スニペット・自由に組めるグローバルショートカット（外付けテンキー・音声入力アプリ対応）をひとつにまとめています。v0.4 で、アプリのループ切替（画面上側中央のアイコン HUD）・押している間のカーソル加速 / 減速・他アプリとのショートカット被り対策（ダブルタップ / 長押し・アプリ別の有効範囲・一時素通し）・音声入力の汎用化（Typeless / Aqua Voice / Superwhisper / macOS 標準 / 任意のアプリ）を追加しました。Swift + SwiftUI + AppKit 製で、Electron / WebView は使っていません。macOS 26 以降では Apple 純正の Liquid Glass で表示します（macOS 15 以前はすりガラスの互換表示）。
 
 ![パネル](docs/screenshots/panel.png)
 
-> **English summary** — Work Keying is a menu-bar utility for macOS 14+ that combines a Spotlight-style clipboard history, text snippets, and fully customizable global shortcuts. v0.3 adds a Liquid Glass UI on macOS 26+ (with a material fallback on older systems), an Arc-style command bar with type filters (All / Text / Images / Pinned / Snippets), `⌘1–9` instant copy and `⇧↩` plain-text copy, snippets with tags and variables (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`), a visual numeric-keypad keymap, JSON export/import of rules and snippets (validated; `⌘V` rules are dropped and custom URL schemes are never auto-approved), a focus-safe glass HUD, and a 3-step onboarding. Shortcuts can be triggered by any key combination including external numeric keypad keys (shown as `⇧Num1`, distinct from `⇧1`) and can open the clipboard panel, invoke a voice-input app such as Aqua Voice (send Fn / any key, tap or hold-to-talk, or bring the app to front), launch or focus an app, open a URL (dangerous schemes such as `file:` and `javascript:` are blocked), or send a key combination (`⌘V` is reserved and never sent). Apple Silicon (arm64) only. Builds are ad-hoc signed, not notarized — see “初回起動” below for how to open it the first time (right-click → Open, or `xattr -cr`). MIT License.
+> **English summary** — Work Keying is a menu-bar utility for macOS 14+ that combines a Spotlight-style clipboard history, text snippets, and fully customizable global shortcuts. v0.3 adds a Liquid Glass UI on macOS 26+ (with a material fallback on older systems), an Arc-style command bar with type filters (All / Text / Images / Pinned / Snippets), `⌘1–9` instant copy and `⇧↩` plain-text copy, snippets with tags and variables (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`), a visual numeric-keypad keymap, JSON export/import of rules and snippets (validated; `⌘V` rules are dropped and custom URL schemes are never auto-approved), a focus-safe glass HUD, and a 3-step onboarding. v0.4 adds an app-cycling action (press one shortcut to bring 2–8 apps to the front in turn, with a Liquid Glass icon HUD at the top center of the screen that springs the highlight to the current app and marks the next one), a hold-to-change cursor speed modifier (e.g. hold Right Option for 2× or Right Shift for 0.4×; it never touches the system tracking speed — only mouse-move deltas are scaled while the key is held, clamped to the displays), conflict avoidance with other apps (double-tap / long-press triggers that pass a single press through to the frontmost app, per-app enable/exclude lists that unregister the hotkey while an excluded app is frontmost, gentle hints for keys commonly used by macOS or apps such as Claude Desktop or Raycast, clear messages when macOS refuses a hotkey, and a 5-minute pass-through from the menu bar), and a generic voice-input action for Typeless, Aqua Voice, Superwhisper, macOS Dictation or any app. Shortcuts can be triggered by any key combination including external numeric keypad keys (shown as `⇧Num1`, distinct from `⇧1`) and can open the clipboard panel, invoke a voice-input app such as Aqua Voice (send Fn / any key, tap or hold-to-talk, or bring the app to front), launch or focus an app, open a URL (dangerous schemes such as `file:` and `javascript:` are blocked), or send a key combination (`⌘V` is reserved and never sent). Apple Silicon (arm64) only. Builds are ad-hoc signed, not notarized — see “初回起動” below for how to open it the first time (right-click → Open, or `xattr -cr`). MIT License.
 
-## 特徴（v0.3）
+## v0.4 の新機能
+
+| 機能 | 内容 |
+|---|---|
+| **アプリをループ切替**＋**上部中央のアイコン HUD** | 1つのルールに 2〜8 個のアプリ（`.app` を選ぶ・起動中のアプリから選ぶ・並び替え・削除）を登録し、押すたびに順番に前面へ。前面のアプリが一覧にあれば次へ、無ければ 1 番目へ。未起動のアプリは「自動で起動して巡回」か「起動中のアプリだけ巡回」を選べる。発動すると画面上側中央（メニューバー・ノッチの下）に Liquid Glass の横長カプセルが出て、登録した全アプリのアイコンを順番に並べ、今のアプリを拡大＋ハイライト＋名前、次のアプリに矢印の印を付ける。続けて押している間は閉じずにハイライトだけがスプリングで移動し、約 1 秒で消える（フォーカスは奪わない） |
+| **押している間のカーソル速度** | 設定 › カーソル速度 で、トリガーキー（右⌥・右⇧ など左右を区別した修飾キー、テンキーなど任意のキー）と倍率（加速 ×1.5 / ×2.0 / ×2.5 / ×3.0、精密 ×0.4 / ×0.6）を ON/OFF できる（最大 4 件）。**macOS のトラッキング速度は一切書き換えない**: キーを押している間だけ、マウス移動（ドラッグを含む）の移動量に倍率を掛けた位置へカーソルを置き、画面の端・ディスプレイの境目で止める。キーを離した瞬間・一時停止・終了で通常の速さに戻る（落ちても OS の設定は汚れない） |
+| **ショートカット被り対策** | 押し方を **単押し / ダブルタップ / 長押し（0.35 秒）** から選べる。ダブルタップ・長押しのルールはホットキーに登録せず、キー入力の入口（イベントタップ）で押下を止め、発動しなかった単押しだけを、押したときの前面のアプリへ**1回**直接送り直すので、そのアプリの中のショートカットと共存できる（アクセシビリティ権限が必要。前面のアプリが変わっていたら送らない。直接届けるため、ほかのアプリのグローバルショートカットとしては動かない。押した時点で入力先のアプリを確かめられない押下 — 前面のアプリを切り替えた直後や、Spotlight など前面のアプリ以外への入力 — は止めずに、そのまま届ける）。単押しのルールは専用（排他）で登録し、ほかのアプリが先に専用で登録していて届かないときは原因を表示する（そのアプリが登録をやめると自動で使えるようになる）。ルールごとに **すべてのアプリで有効 / 指定アプリでは無効（除外）/ 指定アプリだけ有効** を選べる（除外中はホットキーの登録自体を外し、そのアプリへキーがそのまま届く）。macOS 標準（`⌘C`・`⌘Tab`・`⌘Space` など）や常駐アプリが使いがちなキー（`⌥Space` など）には 💡 のヒントを表示。macOS が登録を拒否したときは原因と「キーを変更」ボタンを表示。メニューバーの「ショートカットを 5 分間素通し」で一時的に全ショートカットを止められる |
+| **音声入力 / キー送出の汎用化** | 「音声入力を呼び出す」を特定のアプリに固定せず、**Typeless / Aqua Voice / Superwhisper / macOS 標準 / 任意のアプリ** から選ぶ形に。アプリ側に設定したキー（Fn・右⌥・`⌥Space` など）をトグル・ホールドで送る。v0.3 の設定は自動で移行（Aqua Voice の設定はそのまま） |
+| **ゼロから組む導線** | 設定 › ショートカット の先頭に「＋ ルールを追加」を置き、テンプレートは右の「…」› サンプルから追加 へ。オンボーディングも「ゼロから自分で組む（おすすめ）」を主に |
+| **アプリアイコン** | 青×白の「スーツのピクトグラムがキーを叩く」アイコンを同梱。`scripts/build-icon.sh design.png`（1024×1024）で別の PNG に差し替えて再ビルドするだけで反映（アイコンの中の画像のメタデータは取り除く） |
+
+![アプリの巡回の HUD（画面上側中央）](docs/screenshots/cycle-hud.png)
+
+![アプリをループ切替の設定](docs/screenshots/settings-shortcut-cycle.png)
+
+![押している間のカーソル速度](docs/screenshots/settings-cursor-speed.png)
+
+## 特徴（v0.3 まで）
 
 | 機能 | 内容 |
 |---|---|
@@ -19,9 +36,9 @@
 | **自由ショートカット** | ルールを何個でも追加・編集・削除・一時無効化できる。トリガーは設定画面で実際に押して録音（修飾キー `⇧⌃⌥⌘` ＋任意のキー、外付けテンキーを含む）。表示は Apple 風の等幅キーキャップ（`⇧` `Num 1`） |
 | **テンキーのビジュアルマップ**（v0.3） | ショートカット設定で「リスト / テンキー配列」を切り替え。ガラスのキーキャップのテンキー（`Num0〜9`・`.`・`Enter`・`+`・`-`・`*`・`/`・`=`・`Clear`）に割り当てを表示し、修飾キーのフィルタ（単体 / `⇧` / `⌃` / `⌥` / `⌘`）で切り替え。キーをクリックすると編集シートが開く |
 | **設定の共有（JSON）**（v0.3） | ショートカットのルールとスニペットを JSON で書き出し・読み込み（社内共有向け）。読み込み時は形式・大きさ・件数を検証し、`⌘V` を使うルールは取り込まず、独自の URL スキームは未許可のまま取り込む。先に今の設定を別名で保存する |
-| **HUD**（v0.3） | コピー・ショートカット・Aqua Voice の呼び出し時に、画面下部へ小さなガラスのカプセル（「コピーしました」「Aqua Voice 起動」）を約 0.8 秒表示。フォーカスは奪わない。設定 › 一般 で OFF にできる |
-| **オンボーディング**（v0.3） | 初回起動時だけ、①アクセシビリティの確認 ②テンプレート選択（標準 / 外付けテンキー＋Aqua Voice）③完了とショートカットの確認 の3ステップ。いつでもスキップでき、設定 › 一般 から再表示できる |
-| メニューバー | SF Symbols のモノクロのアイコンで 通常 / 一時停止 / 録音中（音声入力のキーを押し続けている間）を表示。メニューの「一時停止」でショートカットとクリップボードの取り込みを止める（再起動で解除。停止中も、コピーの機密判定だけは本文を読まずに続ける） |
+| **HUD**（v0.3） | コピー・ショートカット・音声入力の呼び出し時に、画面下部へ小さなガラスのカプセル（「コピーしました」「Typeless 起動」など）を約 0.8 秒表示。フォーカスは奪わない。設定 › 一般 で OFF にできる |
+| **オンボーディング**（v0.3） | 初回起動時だけ、①アクセシビリティの確認 ②始め方の選択（ゼロから自分で組む / サンプルから始める）③完了とショートカットの確認 の3ステップ。いつでもスキップでき、設定 › 一般 から再表示できる |
+| メニューバー | SF Symbols のモノクロのアイコンで 通常 / 一時停止 / 素通し中 / 録音中（音声入力のキーを押し続けている間）を表示。メニューの「一時停止」でショートカットとクリップボードの取り込みを止める（再起動で解除。停止中も、コピーの機密判定だけは本文を読まずに続ける）。「ショートカットを 5 分間素通し」はショートカットだけを止め、キーを前面のアプリへそのまま届ける（5 分で自動的に戻る） |
 | ⌘ 空打ちで英数/かな | 設定 › 一般 で ON（既定 OFF） |
 
 自動ペースト（`⌘V` の送出）はしません。`⌘V` は手動の貼り付け用に予約していて、トリガーにも送出キーにも使えません。
@@ -29,14 +46,17 @@
 ### ショートカットで割り当てられる操作
 
 1. **クリップボード履歴パネルを開く**
-2. **音声入力を呼び出す（Aqua Voice など）** — キーを1回押す（トグル）／押している間だけ押し続ける（ホールド）／アプリを前面に・起動／macOS の音声入力（Control 2回）。送るキーは Fn・右⌥ など修飾キー単体や任意の組み合わせ
-3. **アプリを起動 / 前面に** — `.app` を選ぶか、Bundle ID・アプリ名で指定（前面のときにもう一度押すと隠す）。Bundle ID を指定したときは、その ID のアプリだけを起動する。`.app` を選んだときは、同じ Bundle ID の別のコピーではなく、選んだ場所のアプリを起動する
-4. **URL を開く** — `https://` の Web ページ。アプリの URL スキーム（`obsidian://`・`mailto:` など）は、編集画面で開くアプリを確認して「このスキームを許可」を押したものだけ開く（許可は確認したアプリの Bundle ID とインストール先に結び付き、どちらかが変わったら許可し直すまで開かない。開くときは、確認したそのアプリを指定して開く）。`file:`・`javascript:`・`smb:` など危険なスキームは開かない
-5. **ショートカットを送る** — 任意のキーの組み合わせを前面のアプリへ送る
+2. **音声入力 / キー送出（Typeless・Aqua Voice など）** — アプリ（Typeless / Aqua Voice / Superwhisper / macOS 標準 / 任意のアプリ）を選び、キーを1回押す（トグル）／押している間だけ押し続ける（ホールド）／アプリを前面に・起動／macOS の音声入力（Control 2回）。送るキーは Fn・右⌥ など修飾キー単体や任意の組み合わせ
+3. **アプリをループ切替（巡回）**（v0.4） — 登録した 2〜8 個のアプリを押すたびに順番に前面へ（上部中央にアイコンの HUD）
+4. **アプリを起動 / 前面に** — `.app` を選ぶか、Bundle ID・アプリ名で指定（前面のときにもう一度押すと隠す）。Bundle ID を指定したときは、その ID のアプリだけを起動する。`.app` を選んだときは、同じ Bundle ID の別のコピーではなく、選んだ場所のアプリを起動する
+5. **URL を開く** — `https://` の Web ページ。アプリの URL スキーム（`obsidian://`・`mailto:` など）は、編集画面で開くアプリを確認して「このスキームを許可」を押したものだけ開く（許可は確認したアプリの Bundle ID とインストール先に結び付き、どちらかが変わったら許可し直すまで開かない。開くときは、確認したそのアプリを指定して開く）。`file:`・`javascript:`・`smb:` など危険なスキームは開かない
+6. **ショートカットを送る** — 任意のキーの組み合わせを前面のアプリへ送る
 
-ほかに v0.1 からの「範囲スクショ → クリップボード」「スニペットをコピー」も使えます。
+ほかに v0.1 からの「範囲スクショ → クリップボード」「スニペットをコピー」も使えます。どのルールも、押し方（単押し / ダブルタップ / 長押し）と有効にするアプリ（すべて / 除外 / 指定アプリだけ）を選べます（v0.4）。
 
-初期設定の割り当ては「`⌥Space` でパネルを開く」だけです。ほかは「ルールを追加」か「テンプレートから追加」（外付けテンキー・Lofree Flow Lite 84 の右端4キー・Aqua Voice）で足します。
+初期設定の割り当ては「`⌥Space` でパネルを開く」だけです。ほかは先頭の「＋ ルールを追加」で、キーと操作を自由に組み合わせて足します。見本が欲しいときは右の「…」› サンプルから追加（外付けテンキー・Lofree Flow Lite 84 の右端4キー・音声入力・アプリ巡回）も使えます。
+
+`⌥Space` は Claude Desktop・Raycast などもよく使うキーなので、一覧に 💡 のヒントが出ます。そのアプリのショートカットを使い続けるなら、Work Keying のルールは別のキーにしてください（Work Keying のルールは専用で登録するので、後から起動したそのアプリには届きません）。前面のアプリの中のショートカットと被るときは、そのルールを **ダブルタップ** か **長押し** にするか（単押しは前面のアプリへ1回だけ届く）、「有効にするアプリ」でそのアプリを除外してください。
 
 ![ショートカット一覧](docs/screenshots/settings-shortcuts.png)
 
@@ -81,38 +101,39 @@
 
 ### 設定例: 外付けテンキー
 
-設定 › キーボードショートカット › **テンプレートから追加 › 外付けテンキー（⇧ + テンキー）** で、次の5件が入ります（既に同じキーがあるものは追加しません）。
+設定 › キーボードショートカット › 右上の **… › サンプルから追加 › 外付けテンキー（⇧ + テンキー）** で、次の5件が入ります（既に同じキーがあるものは追加しません）。
 
 | トリガー | 操作 |
 |---|---|
 | `⇧Num0` | クリップボード履歴パネルを開く |
-| `⇧Num1` | Aqua Voice（押している間 Fn） |
+| `⇧Num1` | 音声入力（Aqua Voice・押している間 Fn。編集画面で Typeless などに変えられる） |
 | `⇧Num2` | Google Chrome を起動 / 前面に |
 | `⇧Num3` | 範囲スクショ → クリップボード |
 | `⇧Num+` | `⌘⇧4` を送る |
 
 テンキーのキーは `Num1` のように表示し、通常の数字キー（`1`）とは別のキーとして扱います（`Num0〜9`・`Num.`・`Num*`・`Num+`・`Num-`・`Num/`・`Num=`・`NumClear`・`Num↩ Enter`・JIS の `Num,`）。修飾キーなしのテンキーも割り当てられますが、数字入力ができなくなる旨の警告が出ます（専用のテンキーなら問題ありません）。
 
-### 設定例: Aqua Voice
+### 設定例: 音声入力（Typeless・Aqua Voice・Superwhisper など）
 
-1. 設定 › キーボードショートカット › **ルールを追加 › 音声入力を呼び出す**
-2. トリガー欄をクリックして、使いたいキー（例: `⇧Num1`）を押す
-3. プリセットから選ぶ
-   - **Aqua Voice（Fn 押しっぱなし）** — トリガーを押している間だけ Fn を押し続ける。Aqua Voice の既定（Fn）のまま使える
-   - **Aqua Voice（Fn トグル）** — 押すたびに Fn を1回押す（Aqua Voice 側をトグル式にしている場合）
-   - **Aqua Voice（任意のショートカット）** — Aqua Voice の起動キーを `⌃⌥Space` などに変えている場合、同じキーを送る
-   - **Aqua Voice を前面に / 起動**
-4. 「保存」
+1. 設定 › キーボードショートカット › **＋ ルールを追加 › 音声入力 / キー送出**
+2. トリガー欄をクリックして、使いたいキー（例: `⇧Num1`・`⇧⌘Space`）を押す。ほかのアプリと被るなら、押し方を **ダブルタップ** か **長押し** に
+3. 「アプリ」で **Typeless / Aqua Voice / Superwhisper / macOS 標準 / 任意のアプリ** を選ぶ（選んだアプリの既定の呼び出し方が入る）
+   - **Typeless・Aqua Voice** — 既定は「押している間だけ Fn を押し続ける（ホールド）」。アプリ側をトグル式にしているなら「Fn トグル」
+   - **Superwhisper** — 録音キー（例: `⌥Space`）を1回送る（トグル）。アプリ側でキーを変えていたら「送るキー」を合わせる
+   - **macOS 標準** — Control キーを2回押す（システム設定 › キーボード › 音声入力 のショートカットを合わせる）
+   - **任意のアプリ** — アプリ名とそのアプリに設定したキーを指定（音声入力以外のキー送出にも使える）
+4. 必要なら「有効にするアプリ」で、そのキーを自分で使うアプリ（ターミナルなど）を除外
+5. 「保存」
 
-![Aqua Voice の設定](docs/screenshots/settings-shortcut-aqua-voice.png)
+![音声入力の設定（ダブルタップ・Typeless）](docs/screenshots/settings-shortcut-voice.png)
 
 - キーの送出にはアクセシビリティ権限が必要です（下の「権限」）。
-- Fn で絵文字ビューアや macOS の音声入力が開いてしまう場合は、システム設定 › キーボード の「🌐キーを押して」を「何もしない」にするか、Aqua Voice の起動キーを `右⌥` などに変えて同じキーを Work Keying に記録してください。
+- Fn で絵文字ビューアや macOS の音声入力が開いてしまう場合は、システム設定 › キーボード の「🌐キーを押して」を「何もしない」にするか、音声入力アプリの起動キーを `右⌥` などに変えて同じキーを Work Keying に記録してください。
 - 同じキー（Fn など）を押し続けるルールが複数あっても、最後の1つを離すまで Fn は離しません。
 - 押し続けているキーと同じキー（修飾キーの組み合わせが違っても同じキーコード）は、同時にはもう1つ押し続けられず、1回押しでも送りません（先のホールドを途中で終わらせないため）。
-- Aqua Voice の設定によっては、起動キーの2回押しでハンズフリー（押し続けない）録音になります。Work Keying の「トグル」は1回押しなので、Aqua Voice 側を1回押しで開始・停止する設定にするか、「ホールド」を使ってください。
-- 「起動していなければ起動する」が ON のとき、Aqua Voice が起動していなければ（前面にせず）起動します。起動直後はキーを受け取れないので、準備ができたらもう一度押してください。
-- Superwhisper などほかの音声入力アプリも、プリセット「ほかの音声入力アプリ」でアプリ名とキーを指定すれば同じように使えます。
+- アプリの設定によっては、起動キーの2回押しでハンズフリー（押し続けない）録音になります。Work Keying の「トグル」は1回押しなので、アプリ側を1回押しで開始・停止する設定にするか、「ホールド」を使ってください。
+- 「起動していなければ起動する」が ON のとき、アプリが起動していなければ（前面にせず）起動します。起動直後はキーを受け取れないので、準備ができたらもう一度押してください。
+- v0.3 で作った Aqua Voice などのルールは、そのまま v0.4 で動きます（アプリの種類は名前から自動で判定）。
 
 ## インストール
 
@@ -121,7 +142,7 @@
 
 動作環境: macOS 14 以降・Apple Silicon（arm64）のみ。Intel Mac には対応していません（配布する DMG もビルドスクリプトも arm64 専用です）。
 
-> **古い版（v0.1 / v0.2）を使っている場合は、古い版を終了してから v0.3 を起動してください。** 同じ保存先に2つのバージョンが同時にアクセスすると、履歴や画像が壊れるおそれがあります。
+> **古い版（v0.1〜v0.3）を使っている場合は、古い版を終了してから v0.4 を起動してください。** 同じ保存先に2つのバージョンが同時にアクセスすると、履歴や画像が壊れるおそれがあります。
 
 ### 初回起動（Apple Developer ID 未署名アプリ）
 
@@ -147,7 +168,7 @@ open "/Applications/Work Keying.app"
 
 ## 権限
 
-- **アクセシビリティ**（任意）: 音声入力の呼び出し・ショートカットの送出・⌘ 空打ちを使うときだけ必要。履歴・スニペットのコピーには要りません。
+- **アクセシビリティ**（任意）: 音声入力の呼び出し・ショートカットの送出・ダブルタップ / 長押しのルール（許可が無い間は動かず、キーはそのまま前面のアプリへ届く）・カーソル速度・⌘ 空打ちを使うときだけ必要。履歴・スニペットのコピーやアプリの巡回には要りません。
 - **画面収録**: 範囲スクショ（`screencapture -i -c`）の初回に求められたら許可。
 - ホットキー自体は Carbon `RegisterEventHotKey` なので権限なしで動きます。
 
@@ -160,7 +181,11 @@ scripts/test.sh                 # ユニットテスト（swift-testing）
 scripts/build-app.sh            # release ビルド（arm64）+ ad-hoc 署名 → build/Work Keying.app
 scripts/build-app.sh --install  # → ~/Applications/Work Keying.app にもコピー
 scripts/build-dmg.sh            # → dist/WorkKeying-v<VERSION>.dmg と .sha256（マウント・署名検証まで行う）
+scripts/build-icon.sh design.png  # PNG（1024×1024）から Resources/AppIcon.icns を作る（メタデータを除き、確かめてから置き換える）
+scripts/build-icon.sh           # 引数なしは、スクリプトで描く暫定アイコン（同梱のアイコンを置き換えるので注意）
 ```
+
+アプリアイコンは `Resources/AppIcon.icns` を `build-app.sh` が同梱し、`Info.plist` の `CFBundleIconFile` に設定します。デザインを差し替えるときは `scripts/build-icon.sh design.png` の後に `scripts/build-app.sh`（または `build-dmg.sh`）を実行するだけです。
 
 Apple Silicon の Mac と Command Line Tools（Swift 6）だけでビルドできます。見本データで画面だけ確認するには:
 
@@ -169,6 +194,9 @@ Apple Silicon の Mac と Command Line Tools（Swift 6）だけでビルドで�
 "build/Work Keying.app/Contents/MacOS/WorkKeying" --demo --settings-section shortcuts --edit-binding 2
 "build/Work Keying.app/Contents/MacOS/WorkKeying" --demo --settings-section shortcuts --shortcuts-view keymap
 "build/Work Keying.app/Contents/MacOS/WorkKeying" --demo --show-onboarding --onboarding-step 1
+"build/Work Keying.app/Contents/MacOS/WorkKeying" --demo --settings-section shortcuts --edit-binding 1  # アプリの巡回
+"build/Work Keying.app/Contents/MacOS/WorkKeying" --demo --settings-section pointer                    # カーソル速度
+"build/Work Keying.app/Contents/MacOS/WorkKeying" --demo --cycle-hud 1                                # 上部中央の巡回 HUD
 ```
 
 `--demo` は毎回新しい一時ディレクトリを使い、実際のクリップボードを読まず、グローバルショートカットも登録しません（普段使いのデータ・設定に触れません）。
@@ -185,7 +213,7 @@ Apple Silicon の Mac と Command Line Tools（Swift 6）だけでビルドで�
 - 画像ファイルは、履歴から外した画像だけを、外した後の履歴の保存が成功してから消します。消す直前に、保存先にある履歴ファイル（名前に `history` を含むファイルすべて。`history.json` と、その複製・退避 `history.json.*`、手で作った写し）を読み、どれかが名前を含む画像は消しません（名前は大文字・小文字や JSON の書き方の違いを区別せずに比べます）。保存先の一覧を取れない・読めないファイルがある・JSON として解釈できないファイルがある、のどれか1つでも当てはまるときは、画像を1枚も消しません（設定 › 一般 に表示します。壊れた複製・退避を保存先から移動すると再開します）。ロックなどで消せなかった画像は `pending-images-v2.json` に記録し、次の保存（再起動後も）で再試行します（設定 › 一般 から再試行も可）。
 - 履歴や `pending-images-v2.json` の保存に失敗している間は、新しい画像を取り込みません（設定 › 一般 に表示し、「もう一度保存」で再試行できます）。保存前に書いた画像も `pending-images-v2.json` に記録し、保存済みの履歴に載らないまま終了したときは次の起動後の保存で回収します。
 - 新しい版の Work Keying で保存された `settings.json` は、読めた内容で動きますが上書きしません（設定 › 一般 で別名に退避すると保存を再開できます）。
-- v0.1 / v0.2 の設定ファイルはそのまま読めます。新しい版で初めて起動したとき、移行前の `settings.json` を `settings.json.backup-v1-<日時>`（v0.2 からは `settings.json.backup-v2-<日時>`）に複製してから新しい形式で保存します。v0.2 から移行した人には、オンボーディングは出しません。v0.2 の `snippets.json`（タグが無い）もそのまま読めます。起動時に件数の上限を適用して既存の履歴が減る場合も、先に `history.json.backup-before-limit-<日時>` を作ります。
+- v0.1〜v0.3 の設定ファイルはそのまま読めます。新しい版で初めて起動したとき、移行前の `settings.json` を `settings.json.backup-v<旧版の形式>-<日時>`（v0.3 からは `settings.json.backup-v3-<日時>`）に複製してから新しい形式（v0.4 は形式 4）で保存します。v0.3 のルールは「単押し・すべてのアプリで有効」、音声入力はアプリ名から種類（Aqua Voice など）を判定して移行し、カーソル速度は OFF で始まります。v0.4 の項目（押し方・有効にするアプリ・アプリの巡回）を使うルールを書き出したファイルは形式 2 になり、v0.3 では読み込めません（使っていなければ v0.3 でも読める形式 1）。v0.2 から移行した人には、オンボーディングは出しません。v0.2 の `snippets.json`（タグが無い）もそのまま読めます。起動時に件数の上限を適用して既存の履歴が減る場合も、先に `history.json.backup-before-limit-<日時>` を作ります。
 - 1件で 128 KiB（JSON に書いたときの大きさ）を超えるテキストは履歴に入れません。
 
 ### 旧版の保存先から移す
@@ -199,8 +227,8 @@ Apple Silicon の Mac と Command Line Tools（Swift 6）だけでビルドで�
 
 ## 構成
 
-- `Sources/WorkKeyingCore` — UI 非依存のロジック（除外判定・履歴・検索・スニペット展開・ショートカット設定と検証・URL の検証・保存・設定の書き出し / 読み込みの検証・テンキーのマップ・パネルのキー操作）。テスト対象。
-- `Sources/WorkKeying` — AppKit / SwiftUI 本体（`NSPanel` + `NSGlassEffectView` / `NSVisualEffectView`、Liquid Glass と互換表示の共通部品 `Glass.swift`、Carbon ホットキー、CGEventTap、メニューバー）。
+- `Sources/WorkKeyingCore` — UI 非依存のロジック（除外判定・履歴・検索・スニペット展開・ショートカット設定と検証・URL の検証・保存・設定の書き出し / 読み込みの検証・テンキーのマップ・パネルのキー操作・アプリの巡回の順番・カーソル速度の計算・ダブルタップ / 長押しの状態機械・アプリ別の有効範囲・被りのヒント）。テスト対象。
+- `Sources/WorkKeying` — AppKit / SwiftUI 本体（`NSPanel` + `NSGlassEffectView` / `NSVisualEffectView`、Liquid Glass と互換表示の共通部品 `Glass.swift`、Carbon ホットキー、CGEventTap（⌘ 空打ち・カーソル速度）、巡回の HUD、メニューバー）。
 - Command Line Tools だけの環境では SwiftUI の `@State` マクロのプラグインが無いため、`@StateObject` + `Box` で状態を持っています。
 
 ## ライセンス

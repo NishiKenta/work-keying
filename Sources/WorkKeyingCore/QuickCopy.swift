@@ -176,10 +176,13 @@ public enum MenuBarState: Equatable, Sendable {
     case paused
     /// 音声入力のキーを押し続けている（ホールド式の録音中）
     case recording
+    /// ショートカットを一時的に素通し中（キーは前面のアプリへそのまま届く。v0.4）
+    case passThrough
 
-    /// 一時停止が録音より優先（一時停止中はキーを押し続けない）。
-    public static func resolve(paused: Bool, holdingVoiceKey: Bool) -> MenuBarState {
+    /// 一時停止が最優先、次に素通し、録音（一時停止中・素通し中はキーを押し続けない）。
+    public static func resolve(paused: Bool, holdingVoiceKey: Bool, passThrough: Bool = false) -> MenuBarState {
         if paused { return .paused }
+        if passThrough { return .passThrough }
         return holdingVoiceKey ? .recording : .normal
     }
 
@@ -188,6 +191,7 @@ public enum MenuBarState: Equatable, Sendable {
         case .normal: return "command.square"
         case .paused: return "pause.rectangle"
         case .recording: return "waveform.circle.fill"
+        case .passThrough: return "arrow.uturn.right.square"
         }
     }
 
@@ -196,6 +200,7 @@ public enum MenuBarState: Equatable, Sendable {
         case .normal: return "Work Keying"
         case .paused: return "Work Keying（一時停止中）"
         case .recording: return "Work Keying（音声入力中）"
+        case .passThrough: return "Work Keying（ショートカット素通し中）"
         }
     }
 }

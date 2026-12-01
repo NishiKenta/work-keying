@@ -83,62 +83,81 @@ struct ShortcutsPane: View {
                         .foregroundStyle(.red)
                 }
             }
+            // 主導線: ゼロからキーと操作を組み合わせる。サンプルは右の補助メニューへ
             Section {
-                if settings.bindings.isEmpty {
-                    Text("割り当てがありません。下の「ルールを追加」か「テンプレートから追加」で作れます。")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach($model.settings.bindings) { $b in
-                    BindingRow(binding: $b, snippets: model.snippets,
-                               issues: ShortcutValidator.issues(for: b, in: settings, snippetIDs: Set(model.snippets.map(\.id)))
-                                   + (hotKeys.failedIDs.contains(b.id)
-                                      ? [ShortcutIssue(.error, "macOS がこのキーの登録を拒否しました（ほかのアプリやシステムが使用中の可能性）")] : []),
-                               onEdit: { editing.value = b },
-                               onDelete: { model.settings.bindings.removeAll { $0.id == b.id } })
-                }
-                .onMove { model.settings.bindings.move(fromOffsets: $0, toOffset: $1) }
-            } header: {
-                Text("割り当て（\(settings.bindings.count) 件）")
-            } footer: {
-                Text("キー欄をクリックして押すとトリガーを変えられます。行をクリックすると操作を編集できます。同じキーが複数あるときは上にあるものが有効です。⌘V（手動の貼り付け用）と Work Keying が送るキーは割り当てられません。")
-                    .footnote()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            Section {
-                HStack {
+                HStack(spacing: 10) {
                     Menu {
                         ForEach(ShortcutAction.Kind.addable, id: \.self) { kind in
                             Button { addRule(kind) } label: { Label(kind.label, systemImage: kind.symbol) }
                         }
                     } label: {
-                        Label("ルールを追加", systemImage: "plus")
+                        Label("ルールを追加", systemImage: "plus.circle.fill")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
                     }
+                    .menuStyle(.borderlessButton)
                     .fixedSize()
-                    Menu {
-                        ForEach(ShortcutTemplate.all) { t in
-                            Button { applyTemplate(t) } label: { Text(t.title) }
-                        }
-                    } label: {
-                        Label("テンプレートから追加", systemImage: "square.grid.2x2")
-                    }
-                    .fixedSize()
+                    .help("キーと操作を自由に組み合わせて、新しいルールを作ります")
+                    Text("キー・押し方・操作・有効にするアプリを自由に組み合わせます")
+                        .font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button("初期設定に戻す…") { showReset = true }
+                    Menu {
+                        Section("サンプルから追加") {
+                            ForEach(ShortcutTemplate.all) { t in
+                                Button { applyTemplate(t) } label: { Text(t.title) }
+                            }
+                        }
+                        Divider()
+                        Button("初期設定に戻す…", role: .destructive) { showReset = true }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("サンプルから追加・初期設定に戻す")
                 }
                 if let notice {
                     Text(notice).footnote()
                 }
+            }
+
+            Section {
+                if settings.bindings.isEmpty {
+                    Text("まだルールがありません。上の「＋ ルールを追加」から、キーと操作を自由に組み合わせて作れます。")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach($model.settings.bindings) { $b in
+                    BindingRow(binding: $b, snippets: model.snippets,
+                               issues: ShortcutValidator.issues(for: b, in: settings, snippetIDs: Set(model.snippets.map(\.id)))
+                                   + runtimeIssues(b),
+                               failure: hotKeys.failures[b.id],
+                               onEdit: { editing.value = b },
+                               onDelete: { model.settings.bindings.removeAll { $0.id == b.id } })
+                }
+                .onMove { model.settings.bindings.move(fromOffsets: $0, toOffset: $1) }
+            } header: {
+                Text("ルール（\(settings.bindings.count) 件）")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("外付けテンキーは「Num 1」のように通常の数字キー（1）と区別して記録します（例: ⇧ Num 1）。上の「テンキー配列」で、割り当てをテンキーの形で確認・編集できます。")
-                    Text("テンプレート: \(ShortcutTemplate.all.map(\.title).joined(separator: " / "))。同じキーが既にあるものは追加しません。")
+                    Text("キー欄をクリックして押すとトリガーを変えられます。行をクリックすると押し方・操作・有効にするアプリを編集できます。同じキーが複数あるときは上にあるものが有効です。⌘V（手動の貼り付け用）と Work Keying が送るキーは割り当てられません。")
+                    Text("💡 の印は、ほかのアプリや macOS 標準と被りそうなキーです。ほかのアプリのグローバルショートカットと被るなら別のキーに、前面のアプリの中のショートカットと被るならダブルタップ・長押し（単押しは前面のアプリへ1回だけ届きます）にしてください。特定のアプリでだけ止めたいときは「有効にするアプリ」で除外できます。")
+                    Text("外付けテンキーは「Num 1」のように通常の数字キー（1）と区別して記録します。上の「テンキー配列」で、割り当てをテンキーの形で確認・編集できます。")
                 }
                 .footnote()
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// 実行時にわかった問題（ダブルタップ / 長押しに必要な権限が無い）
+    private func runtimeIssues(_ b: ShortcutBinding) -> [ShortcutIssue] {
+        var out: [ShortcutIssue] = []
+        if b.enabled, b.usesEventTap, hotKeys.gestureUnavailable {
+            out.append(.init(.error, "ダブルタップ・長押しにはアクセシビリティの許可が必要です（許可するまで動かず、キーはそのまま前面のアプリへ届きます）"))
+        }
+        return out
     }
 
     /// 空いている F13〜F20（無ければ F13）。新しいルールの仮のトリガー。
@@ -155,19 +174,20 @@ struct ShortcutsPane: View {
 
     private func applyTemplate(_ t: ShortcutTemplate) {
         let n = ShortcutTemplate.append(t.make(), to: &model.settings.bindings)
-        notice = n == 0 ? "「\(t.title)」のキーはすべて割り当て済みです" : "「\(t.title)」から \(n) 件追加しました"
+        notice = n == 0 ? "サンプル「\(t.title)」のキーはすべて割り当て済みです" : "サンプル「\(t.title)」から \(n) 件追加しました（自由に変更・削除できます）"
     }
 }
 
 extension ShortcutAction.Kind {
     /// 「ルールを追加」に出す操作（v0.1 の音声入力トグルは voiceInput に統合したので出さない）
-    static let addable: [ShortcutAction.Kind] = [.showPanel, .voiceInput, .activateApp, .openURL, .sendKeys, .screenshotToClipboard, .expandSnippet]
+    static let addable: [ShortcutAction.Kind] = [.activateApp, .cycleApps, .voiceInput, .sendKeys, .openURL, .expandSnippet, .showPanel, .screenshotToClipboard]
 
     func defaultAction(snippets: [Snippet]) -> ShortcutAction {
         switch self {
         case .showPanel: return .showPanel
-        case .voiceInput: return .voiceInput(VoiceInputConfig())
+        case .voiceInput: return .voiceInput(VoiceApp.typeless.defaultConfig)
         case .activateApp: return .activateApp(bundleID: "", name: "")
+        case .cycleApps: return .cycleApps(CycleAppsConfig())
         case .openURL: return .openURL("https://")
         case .sendKeys: return .sendKeys(KeyCombo(keyCode: 0x15, modifiers: KeyCombo.cmd | KeyCombo.shift))
         case .screenshotToClipboard: return .screenshotToClipboard
@@ -181,6 +201,7 @@ extension ShortcutAction.Kind {
         case .showPanel: return .blue
         case .voiceInput: return .cyan
         case .activateApp: return .teal
+        case .cycleApps: return .orange
         case .openURL: return .green
         case .sendKeys: return .indigo
         case .screenshotToClipboard: return .pink
@@ -190,31 +211,69 @@ extension ShortcutAction.Kind {
     }
 }
 
+extension ShortcutIssue {
+    var symbol: String {
+        switch level {
+        case .error: return "xmark.octagon.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .info: return "lightbulb.fill"
+        }
+    }
+
+    var color: Color {
+        switch level {
+        case .error: return .red
+        case .warning: return .orange
+        case .info: return .blue
+        }
+    }
+}
+
 struct BindingRow: View {
     @Binding var binding: ShortcutBinding
     let snippets: [Snippet]
     let issues: [ShortcutIssue]
+    /// macOS がホットキーの登録を拒否した理由（v0.4: 原因と「キーを変更」ボタンを出す）
+    var failure: String? = nil
     let onEdit: () -> Void
     let onDelete: () -> Void
     @StateObject private var _hovering = Box<Bool>(false)
     private var hovering: Bool { get { _hovering.value } nonmutating set { _hovering.value = newValue } }
 
     var body: some View {
-        let hasError = issues.contains { $0.level == .error }
+        let hasError = issues.contains { $0.level == .error } || failure != nil
         HStack(spacing: 10) {
             ActionIcon(action: binding.action)
             VStack(alignment: .leading, spacing: 2) {
                 Text(binding.action.label(snippets: snippets)).lineLimit(1).truncationMode(.middle)
+                if let scope = binding.scope.summary {
+                    Label(scope, systemImage: binding.scope.mode == .exclude ? "nosign.app" : "app.badge.checkmark")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
                 ForEach(issues, id: \.self) { issue in
-                    Label(issue.message, systemImage: issue.level == .error ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    Label(issue.message, systemImage: issue.symbol)
                         .font(.caption)
-                        .foregroundStyle(issue.level == .error ? Color.red : Color.orange)
+                        .foregroundStyle(issue.color)
                         .lineLimit(2)
+                }
+                if let failure {
+                    HStack(spacing: 6) {
+                        Label(failure, systemImage: "xmark.octagon.fill").font(.caption).foregroundStyle(.red).lineLimit(3)
+                        Button("キーを変更", action: onEdit).controlSize(.small)
+                    }
                 }
             }
             .contentShape(Rectangle())
             .onTapGesture(perform: onEdit)
             Spacer(minLength: 8)
+            if let badge = binding.trigger.badge {
+                Text(badge)
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                    .foregroundStyle(Color.accentColor)
+                    .help(binding.trigger.label)
+            }
             ShortcutRecorder(combo: $binding.combo, mode: .trigger)
             Toggle("", isOn: $binding.enabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
                 .help(binding.enabled ? "一時的に無効にする" : "有効にする")
@@ -298,19 +357,28 @@ struct BindingEditor: View {
                     if let recordError {
                         Label(recordError, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
                     }
+                    Picker("押し方", selection: $draft.value.trigger) {
+                        ForEach(TriggerStyle.allCases, id: \.self) { t in Text(t.label).tag(t) }
+                    }
                     Picker("操作", selection: kindBinding) {
                         ForEach(kinds, id: \.self) { k in Label(k.label, systemImage: k.symbol).tag(k) }
                     }
                 } footer: {
-                    Text("修飾キー（⇧ ⌃ ⌥ ⌘）と任意のキーの組み合わせを押して記録します。外付けテンキーは Num1 のように通常の数字キーと区別されます。Esc で取り消し。")
+                    Text(draft.value.trigger == .single
+                         ? "修飾キー（⇧ ⌃ ⌥ ⌘）と任意のキーの組み合わせを押して記録します。外付けテンキーは Num1 のように通常の数字キーと区別されます。Esc で取り消し。"
+                         : "\(draft.value.trigger.label)で発動します。発動しなかった単押し（\(draft.value.trigger == .doubleTap ? "1回だけ押した" : "すぐ離した")とき）は、押したときの前面のアプリへ1回だけ直接送り直します（そのアプリの中のショートカットと共存できます。ほかのアプリのグローバルショートカットとしては動きません）。アクセシビリティ権限が必要で、前面のアプリが変わっていたら送りません。")
                         .footnote()
                 }
                 ActionFields(action: $draft.value.action, approvals: $approvals.value, model: model)
-                if !issues.isEmpty {
+                ScopeFields(scope: $draft.value.scope)
+                if !issues.isEmpty || failure != nil {
                     Section {
+                        if let failure {
+                            Label(failure, systemImage: "xmark.octagon.fill").foregroundStyle(.red).font(.callout)
+                        }
                         ForEach(issues, id: \.self) { i in
-                            Label(i.message, systemImage: i.level == .error ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(i.level == .error ? Color.red : Color.orange)
+                            Label(i.message, systemImage: i.symbol)
+                                .foregroundStyle(i.color)
                                 .font(.callout)
                         }
                     } header: { Text("確認") }
@@ -326,7 +394,13 @@ struct BindingEditor: View {
             }
             .padding(16)
         }
-        .frame(width: 560, height: 600)
+        .frame(width: 600, height: 700)
+    }
+
+    /// macOS が登録を拒否した理由（キー・押し方を変えていなければ）
+    private var failure: String? {
+        guard draft.value.combo == original.combo else { return nil }
+        return MainActor.assumeIsolated { HotKeyCenter.shared.failures[original.id] }
     }
 
     private var kinds: [ShortcutAction.Kind] {
@@ -351,6 +425,8 @@ struct ActionFields: View {
         switch action {
         case .voiceInput(let v):
             VoiceInputFields(config: Binding(get: { v }, set: { action = .voiceInput($0) }))
+        case .cycleApps(let c):
+            CycleAppsFields(config: Binding(get: { c }, set: { action = .cycleApps($0) }))
         case .activateApp(let id, let name, let path):
             Section {
                 HStack {
@@ -399,7 +475,7 @@ struct ActionFields: View {
             }
         case .toggleDictation:
             Section {
-                Text("v0.1 の音声入力トグルです（送り方は 設定 › 一般 の「音声入力」）。Aqua Voice などを使う場合は「音声入力を呼び出す」に切り替えてください。")
+                Text("v0.1 の音声入力トグルです（送り方は 設定 › 一般 の「音声入力」）。Typeless・Aqua Voice などを使う場合は「音声入力 / キー送出」に切り替えてください。")
                     .footnote()
             }
         case .showPanel:
@@ -484,23 +560,32 @@ struct URLStatus: View {
     }
 }
 
-/// 「音声入力を呼び出す」の入力欄（Aqua Voice のプリセットと設定ガイド）。
+/// 「音声入力 / キー送出」の入力欄。アプリ（Typeless・Aqua Voice・Superwhisper・macOS 標準・任意）を選び、
+/// そのアプリ側に設定したキーを送る（v0.4 で特定のアプリに固定しない形に）。
 struct VoiceInputFields: View {
     @Binding var config: VoiceInputConfig
 
     var body: some View {
         Section {
-            Menu {
-                ForEach(VoiceInputConfig.presets) { p in
-                    Button { config = p.config } label: { Text(p.title) }
+            Picker("アプリ", selection: appBinding) {
+                ForEach(VoiceApp.allCases, id: \.self) { a in Text(a.title).tag(a) }
+            }
+            .pickerStyle(.segmented)
+            Text(config.app.guide).footnote()
+            let presets = VoiceInputConfig.presets.filter { $0.config.app == config.app }
+            if presets.count > 1 {
+                Menu {
+                    ForEach(presets) { p in
+                        Button { config = p.config } label: { Text(p.title) }
+                    }
+                } label: {
+                    Label(presetTitle ?? "\(config.app.title) の呼び出し方を選ぶ", systemImage: "waveform")
                 }
-            } label: {
-                Label(presetTitle ?? "プリセットを選ぶ", systemImage: "waveform")
+                if let detail = VoiceInputConfig.presets.first(where: { $0.config == config })?.detail {
+                    Text(detail).footnote()
+                }
             }
-            if let detail = VoiceInputConfig.presets.first(where: { $0.config == config })?.detail {
-                Text(detail).footnote()
-            }
-        } header: { Text("音声入力（Aqua Voice など）") }
+        } header: { Text("音声入力 / キー送出") }
 
         Section {
             Picker("呼び出し方", selection: $config.method) {
@@ -513,13 +598,14 @@ struct VoiceInputFields: View {
                 HStack(spacing: 6) {
                     Text("よく使うキー:").footnote()
                     ForEach([KeyCombo.fnKey, KeyCombo(keyCode: KeyCode.rightOption), KeyCombo(keyCode: KeyCode.rightCommand),
+                             KeyCombo(keyCode: KeyCode.space, modifiers: KeyCombo.option),
                              KeyCombo(keyCode: KeyCode.space, modifiers: KeyCombo.control | KeyCombo.option)], id: \.self) { k in
                         Button(k.displayString) { config.key = k }.controlSize(.small)
                     }
                 }
             }
             if config.method != .systemDictation {
-                TextField("アプリ名", text: $config.appName, prompt: Text(VoiceInputConfig.aquaVoiceName))
+                TextField("アプリ名", text: $config.appName, prompt: Text(config.app.searchName.isEmpty ? "アプリ名" : config.app.searchName))
                 TextField("Bundle ID（任意）", text: $config.bundleID, prompt: Text("空ならアプリ名で探します"))
                 if config.sendsKey {
                     Toggle("起動していなければ起動する", isOn: $config.launchIfNeeded)
@@ -527,15 +613,175 @@ struct VoiceInputFields: View {
             }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Aqua Voice の設定ガイド: Aqua Voice の起動キー（既定は Fn）と、ここの「送るキー」を同じにします。Aqua Voice 側が押しっぱなし式なら「ホールド」、押すたびに切り替える式なら「トグル」を選びます。")
-                Text("Fn が絵文字ビューアや macOS の音声入力を開いてしまう場合は、システム設定 › キーボード の「🌐キーを押して」を「何もしない」にするか、Aqua Voice の起動キーを右⌥ や ⌃⌥Space などに変えて、同じキーをここに記録してください。キーの送出にはアクセシビリティ権限が必要です。")
+                Text("アプリ側の起動キー（Typeless・Aqua Voice は既定で Fn）と、ここの「送るキー」を同じにします。アプリ側が押しっぱなし式なら「ホールド」、押すたびに切り替える式なら「トグル」を選びます。音声入力アプリ以外にも、任意のアプリへキーを送る用途に使えます。")
+                Text("Fn が絵文字ビューアや macOS の音声入力を開いてしまう場合は、システム設定 › キーボード の「🌐キーを押して」を「何もしない」にするか、アプリ側の起動キーを右⌥ や ⌃⌥Space などに変えて、同じキーをここに記録してください。キーの送出にはアクセシビリティ権限が必要です。")
             }
             .footnote()
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
+    /// アプリを変えたら、そのアプリの既定の呼び出し方にする
+    private var appBinding: Binding<VoiceApp> {
+        Binding(get: { config.app }, set: { a in if a != config.app { config = a.defaultConfig } })
+    }
+
     private var presetTitle: String? { VoiceInputConfig.presets.first { $0.config == config }?.title }
+}
+
+/// 「アプリをループ切替」の入力欄（2〜8 個のアプリ。追加・並び替え・削除）。
+struct CycleAppsFields: View {
+    @Binding var config: CycleAppsConfig
+
+    var body: some View {
+        Section {
+            if config.apps.isEmpty {
+                Text("まだアプリがありません。「アプリを追加…」か「起動中のアプリから」で 2 個以上登録してください。").footnote()
+            }
+            ForEach(Array(config.apps.enumerated()), id: \.offset) { i, app in
+                HStack(spacing: 8) {
+                    Text("\(i + 1)").font(.system(size: 11, weight: .semibold, design: .rounded)).foregroundStyle(.secondary).frame(width: 14)
+                    Image(nsImage: icon(app)).resizable().frame(width: 22, height: 22)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(app.displayName)
+                        if !app.bundleID.isEmpty { Text(app.bundleID).font(.caption2).foregroundStyle(.secondary) }
+                    }
+                    Spacer()
+                    Button { config.move(from: i, to: i - 1) } label: { Image(systemName: "chevron.up") }
+                        .buttonStyle(.borderless).disabled(i == 0).help("上へ")
+                    Button { config.move(from: i, to: i + 1) } label: { Image(systemName: "chevron.down") }
+                        .buttonStyle(.borderless).disabled(i == config.apps.count - 1).help("下へ")
+                    Button { config.apps.remove(at: i) } label: { Image(systemName: "minus.circle.fill").foregroundStyle(.secondary) }
+                        .buttonStyle(.borderless).help("削除")
+                }
+            }
+            HStack {
+                Button("アプリを追加…") { chooseApps() }
+                    .disabled(config.apps.count >= CycleAppsConfig.maxApps)
+                Menu("起動中のアプリから") {
+                    ForEach(runningApps(), id: \.self) { a in
+                        Button(a.displayName) { config.add(a) }
+                    }
+                }
+                .fixedSize()
+                .disabled(config.apps.count >= CycleAppsConfig.maxApps)
+                Spacer()
+                Text("\(config.apps.count) / \(CycleAppsConfig.maxApps)").font(.caption).foregroundStyle(.secondary)
+            }
+        } header: { Text("巡回するアプリ（\(CycleAppsConfig.minApps)〜\(CycleAppsConfig.maxApps) 個・上から順番）") } footer: {
+            Text("押すたびに次のアプリを前面にします。前面のアプリが一覧にあればその次へ、一覧に無ければ 1 番目へ。最後の次は 1 番目に戻ります。")
+                .footnote()
+        }
+        Section {
+            Picker("起動していないアプリ", selection: $config.launchIfNeeded) {
+                Text("自動で起動して巡回する").tag(true)
+                Text("起動中のアプリだけ巡回する").tag(false)
+            }
+            Toggle("画面上側中央にアイコンの HUD を出す", isOn: $config.showHUD)
+        } footer: {
+            Text("HUD は登録したアプリのアイコンを順番に並べ、今のアプリを大きく、次のアプリに矢印の印を付けます。続けて押している間は閉じず、約 1 秒で消えます（フォーカスは奪いません）。")
+                .footnote()
+        }
+    }
+
+    private func icon(_ app: CycleApp) -> NSImage { MainActor.assumeIsolated { CycleIcons.icon(for: app) } }
+
+    /// 起動中の通常のアプリ（Dock に出るもの。Work Keying 自身を除く）
+    private func runningApps() -> [CycleApp] {
+        NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier }
+            .compactMap { a in
+                guard let id = a.bundleIdentifier else { return nil }
+                return CycleApp(bundleID: id, name: a.localizedName ?? id, path: a.bundleURL?.path ?? "")
+            }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    private func chooseApps() {
+        let p = NSOpenPanel()
+        p.directoryURL = URL(fileURLWithPath: "/Applications")
+        p.allowedContentTypes = [.application]
+        p.allowsMultipleSelection = true
+        p.prompt = "追加"
+        guard p.runModal() == .OK else { return }
+        for url in p.urls {
+            let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+            config.add(CycleApp(bundleID: Bundle(url: url)?.bundleIdentifier ?? "", name: name, path: url.path))
+        }
+    }
+}
+
+/// 「有効にするアプリ」の入力欄（すべて / 指定アプリでは無効 / 指定アプリだけ）。
+struct ScopeFields: View {
+    @Binding var scope: AppScope
+
+    var body: some View {
+        Section {
+            Picker("有効にするアプリ", selection: $scope.mode) {
+                ForEach(AppScope.Mode.allCases, id: \.self) { m in Text(m.label).tag(m) }
+            }
+            if scope.mode != .all {
+                ForEach(Array(scope.apps.enumerated()), id: \.offset) { i, app in
+                    HStack(spacing: 8) {
+                        if let img = MainActor.assumeIsolated({ AppIconCache.icon(for: app.bundleID) }) {
+                            Image(nsImage: img).resizable().frame(width: 18, height: 18)
+                        } else {
+                            Image(systemName: "app").frame(width: 18, height: 18)
+                        }
+                        Text(app.name.isEmpty ? app.bundleID : app.name)
+                        Text(app.bundleID).font(.caption2).foregroundStyle(.secondary)
+                        Spacer()
+                        Button { scope.apps.remove(at: i) } label: { Image(systemName: "minus.circle.fill").foregroundStyle(.secondary) }
+                            .buttonStyle(.borderless)
+                    }
+                }
+                HStack {
+                    Button("アプリを追加…") { chooseApps() }
+                    Menu("起動中のアプリから") {
+                        ForEach(runningApps(), id: \.bundleID) { a in
+                            Button(a.name) { add(a) }
+                        }
+                    }
+                    .fixedSize()
+                    Spacer()
+                }
+                .disabled(scope.apps.count >= AppScope.maxApps)
+            }
+        } header: { Text("有効にするアプリ") } footer: {
+            Text(scope.mode == .exclude
+                 ? "指定したアプリが前面の間は、このキーの登録を外します。そのアプリ（例: Claude Desktop・Typeless）には同じキーがそのまま届きます。"
+                 : scope.mode == .only
+                    ? "指定したアプリが前面のときだけ、このキーを登録します。ほかのアプリでは、同じキーがそのアプリへそのまま届きます。"
+                    : "すべてのアプリで有効です。特定のアプリと同じキーを使うときは、そのアプリを除外できます。")
+                .footnote()
+        }
+    }
+
+    private func add(_ a: ScopedApp) {
+        guard !a.bundleID.isEmpty, !scope.apps.contains(where: { $0.bundleID.caseInsensitiveCompare(a.bundleID) == .orderedSame }),
+              scope.apps.count < AppScope.maxApps else { return }
+        scope.apps.append(a)
+    }
+
+    private func runningApps() -> [ScopedApp] {
+        NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier }
+            .compactMap { a in a.bundleIdentifier.map { ScopedApp(bundleID: $0, name: a.localizedName ?? $0) } }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func chooseApps() {
+        let p = NSOpenPanel()
+        p.directoryURL = URL(fileURLWithPath: "/Applications")
+        p.allowedContentTypes = [.application]
+        p.allowsMultipleSelection = true
+        p.prompt = "追加"
+        guard p.runModal() == .OK else { return }
+        for url in p.urls {
+            guard let id = Bundle(url: url)?.bundleIdentifier else { continue }
+            add(ScopedApp(bundleID: id, name: FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")))
+        }
+    }
 }
 
 // MARK: キーの記録

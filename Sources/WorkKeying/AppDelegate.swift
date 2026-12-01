@@ -16,6 +16,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 一時停止中（ショートカットを外し、クリップボードを取り込まない）。起動し直すと解除される
     private var isPaused = false
     private var pauseItem: NSMenuItem?
+    /// ショートカットの素通し（v0.4）。一定時間でもとに戻す
+    private var passThroughItem: NSMenuItem?
+    private var passThroughEnd: DispatchWorkItem?
+    static let passThroughMinutes = 5
+    /// ダブルタップ・長押しの判定（v0.4）
+    private var gestures = TriggerGestureMachine()
+    private var gestureTimers: [UUID: DispatchWorkItem] = [:]
+    private var gestureUnavailableNotified = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = ProcessInfo.processInfo.arguments
@@ -50,8 +58,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         if !demo { monitor.start() } // 見本データのときは実際のクリップボードを読まない
 
-        HotKeyCenter.shared.onAction = { [weak self] binding, pressed in self?.handleHotKey(binding, pressed: pressed) }
-        HotKeyCenter.shared.willUnregister = { KeyOutput.shared.releaseAll() }
+        // 単押し（Carbon のホットキー）
+        HotKeyCenter.shared.onAction = { [weak self] binding, pressed in
+            self?.handleKey(binding, pressed: pressed, now: ProcessInfo.processInfo.systemUptime, origin: HotKeyCenter.shared.frontmost().pid)
+        }
+        // ダブルタップ・長押し（HID の段階のイベントタップ。押した時刻と、押下の宛先のプロセスはタップの中で確定する）
+        GestureKeyTap.shared.onEvent = { [weak self] e in self?.handleKey(e.binding, pressed: e.pressed, now: e.time, origin: e.origin) }
+        // ルールか、キーを取り込むかどうか（一時停止・素通し・キーの記録）が変わったら、待っている判定を捨てる
+        GestureKeyTap.shared.onInvalidate = { [weak self] in self?.invalidateGestures() }
+        GestureKeyTap.shared.onLost = { [weak self] bindings in
+            for b in bindings {
+                KeyOutput.shared.release(owner: b.id)
+                self?.resetGesture(b.id)
+            }
+        }
+        // 一時停止・素通し・キーの記録の間は、カーソル速度のトリガーキーも止めない（入力を奪う範囲をそろえる）
+        HotKeyCenter.shared.onCaptureChange = { capture in CursorSpeedTap.shared.setKeyCapture(capture) }
+        HotKeyCenter.shared.willUnregister = { [weak self] in
+            KeyOutput.shared.releaseAll()
+            self?.resetGestures()
+        }
+        // 前面のアプリが変わったら、アプリ別の有効範囲に合わせて登録を差し替える（範囲外のルールのキーはそのアプリへ届く）
+        HotKeyCenter.shared.didUnregisterBinding = { [weak self] id in
+            KeyOutput.shared.release(owner: id)
+            self?.resetGesture(id)
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { HotKeyCenter.shared.sync() }
+        }
         panel.state.clipboardState = { [weak monitor] in monitor?.clipboardTextState() ?? .unstable }
         model.onImagesInvalidated = { [weak monitor] in monitor?.invalidatePendingImages() }
         applySettings(model.settings)
@@ -103,6 +137,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settingsWindow.show(section: s, editIndex: value("--edit-binding").flatMap(Int.init))
         }
         if let m = value("--hud") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { HUD.success(m, symbol: "waveform") } }
+        // --cycle-hud N: 見本の巡回ルールの HUD を、N 番目を今のアプリにして出し続ける（スクリーンショット用）
+        if demo, let n = value("--cycle-hud").flatMap(Int.init),
+           let cfg = model.settings.bindings.lazy.compactMap({ b -> CycleAppsConfig? in if case .cycleApps(let c) = b.action { return c } else { return nil } }).first {
+            let available = AppCycleService.availability(cfg.apps, launchIfNeeded: true)
+            let cur = min(max(n, 0), cfg.apps.count - 1)
+            let show: @MainActor @Sendable () -> Void = {
+                CycleHUD.show(apps: cfg.apps, current: cur, upcoming: AppCycler.next(count: cfg.apps.count, current: cur) { available[$0] },
+                              available: available)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { show() }
+            Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in MainActor.assumeIsolated { show() } }
+        }
         // 初回（設定未完了）だけオンボーディングを開く。見本データでは --show-onboarding のときだけ
         if demo ? args.contains("--show-onboarding") : model.needsOnboarding {
             OnboardingController.shared.show(model: model, step: value("--onboarding-step").flatMap(Int.init) ?? 0)
@@ -111,6 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         KeyOutput.shared.releaseAll()
+        CursorSpeedTap.shared.shutdown() // 押している扱いを捨てる（OS の設定は最初から変えていない）
         model?.flush() // 起動をやめたときは、まだ無い
     }
 
@@ -160,10 +207,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         HUD.enabled = s.showsHUD
         guard !isDemo else { return } // 見本データのときはキーを奪わない（普段使いの Work Keying と衝突しない）
         HotKeyCenter.shared.register(s, snippetIDs: Set(model.snippets.map(\.id)))
+        // 使えなくなったときに1回だけ知らせる（設定を変えるたびには出さない）
+        let unavailable = HotKeyCenter.shared.gestureUnavailable
+        defer { gestureUnavailableNotified = unavailable }
+        if unavailable, !gestureUnavailableNotified {
+            Permissions.requestAccessibility()
+            Toast.show("アクセシビリティが未許可のため、ダブルタップ・長押しのショートカットは動きません（キーはそのまま前面のアプリへ届きます）",
+                       symbol: "hand.raised.fill")
+        }
+        applyTaps(s)
+    }
+
+    /// ⌘ 空打ち・カーソル速度のタップを、設定と一時停止の状態に合わせる。一時停止でタップを止めるのもここ（止める経路を
+    /// 1つにする。カーソル速度のタップは、押下を止めたキーの離脱を受け取ってから止まる。v0.4 第3回レビュー 中3）。
+    private func applyTaps(_ s: AppSettings) {
         if s.commandKanaSwitch && !isPaused {
             if !CommandKanaTap.shared.start() { Permissions.requestAccessibility() }
         } else {
             CommandKanaTap.shared.stop()
+        }
+        // 押している間だけカーソルの速さを変える（v0.4。タップを入れられなければ権限を求める）
+        if !CursorSpeedTap.shared.apply(rules: s.validated().cursorSpeedRules, paused: isPaused, keyCapture: !HotKeyCenter.shared.isBlocked) {
+            Permissions.requestAccessibility()
+            Toast.show("アクセシビリティが未許可のため、カーソル速度の変更を使えません", symbol: "hand.raised.fill")
         }
     }
 
@@ -171,19 +237,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // キーの送出（1回押し・Control 2回・ホールド）はすべて KeyOutput を通す（同じキーコードの競合を1か所で扱う）
 
-    private func handleHotKey(_ binding: ShortcutBinding, pressed: Bool) {
-        if !pressed {
+    /// 押した・離した通知を、押し方（単押し・ダブルタップ・長押し）に合わせて発動・離す・送り直すに変える。
+    /// 判定は押した・離した時刻で確定する（タイマーが遅れても結果は変わらない）。
+    private func handleKey(_ binding: ShortcutBinding, pressed: Bool, now: TimeInterval, origin: Int32) {
+        let out = pressed ? gestures.press(binding.id, style: binding.trigger, now: now, origin: origin)
+                          : gestures.release(binding.id, style: binding.trigger, now: now)
+        scheduleGestureTimer(binding)
+        for o in out { perform(o, binding: binding) }
+    }
+
+    /// 発動・送り直しは、そのルールが今も同じ内容で有効なときだけ（押下・タイマーが届く前に無効化・削除・変更された古いルール、
+    /// 一時停止・素通し・キーの記録の間は実行しない。v0.4 第2回レビュー 中2）。離す（押し続けているキーの key-up）は必ず行う。
+    private func perform(_ out: TriggerGestureMachine.Output, binding: ShortcutBinding) {
+        switch out {
+        case .release:
             KeyOutput.shared.release(owner: binding.id)
+        case .fire:
+            guard HotKeyCenter.shared.isCurrent(binding) else { return }
+            fire(binding)
+        case .passThrough(let origin):
+            guard HotKeyCenter.shared.isCurrent(binding) else { return }
+            passThrough(binding, origin: origin)
+        }
+    }
+
+    /// ダブルタップの2回目待ち・長押しの判定の時間切れを予約する。期限より少し後（GestureTiming.expiryGrace）に処理し、
+    /// 期限より前に押した・離した入力（イベントの発生時刻で判定する）を OS がタップへ届けるのを待つ（v0.4 第2回レビュー 中3）。
+    /// 時間切れの判定の前に、タップが受け取り済みの入力をすべて状態機械へ反映する（受け取り済みの入力より先に、発動・送り直しを
+    /// 確定させない。v0.4 第3回レビュー 中2）。
+    private func scheduleGestureTimer(_ binding: ShortcutBinding) {
+        gestureTimers.removeValue(forKey: binding.id)?.cancel()
+        guard let due = gestures.deadline(binding.id, style: binding.trigger) else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // 先に取り込む（ここで届いた離脱・2回目の押下が、下の判定の前に反映される。タイマーも取り直される）
+                GestureKeyTap.shared.drain()
+                for o in self.gestures.expire(binding.id, style: binding.trigger, now: ProcessInfo.processInfo.systemUptime) {
+                    self.perform(o, binding: binding)
+                }
+                self.scheduleGestureTimer(binding)
+            }
+        }
+        gestureTimers[binding.id] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, due + GestureTiming.expiryGrace - ProcessInfo.processInfo.systemUptime),
+                                      execute: work)
+    }
+
+    private func resetGesture(_ id: UUID) {
+        gestureTimers.removeValue(forKey: id)?.cancel()
+        gestures.reset(id)
+    }
+
+    /// 一時停止・素通し・キーの記録を始めたときは、待っている判定（ダブルタップの1回目など）を捨てる（送り直さない）。
+    private func resetGestures() {
+        for (_, w) in gestureTimers { w.cancel() }
+        gestureTimers.removeAll()
+        gestures.resetAll()
+    }
+
+    /// ダブルタップ・長押しのルールか、キーを取り込むかどうかが変わった（世代が進んだ）。待っている判定（1回目の押下・
+    /// 長押しの途中）とそのタイマーを捨て、変わる前の押下では発動も送り直しもしない（無効にしてすぐ戻した・一時停止して
+    /// すぐ再開した、のように値が元に戻っても同じ。v0.4 第3回レビュー 中1）。押し続けているキー（ホールド式の音声入力）は離す。
+    private func invalidateGestures() {
+        for id in gestures.resetGestures() {
+            gestureTimers.removeValue(forKey: id)?.cancel()
+            KeyOutput.shared.release(owner: id)
+        }
+    }
+
+    /// 今キー入力を受け取るプロセス。Work Keying のウィンドウ・パネルがキー入力を受けているなら自分、それ以外は前面のアプリ。
+    private func keyTargetPID() -> Int32 {
+        NSApp.keyWindow != nil ? ProcessInfo.processInfo.processIdentifier : HotKeyCenter.shared.frontmost().pid
+    }
+
+    /// 発動しなかった押下（ダブルタップの1回目だけ・長押しの前に離した）を、1回だけ送り直す。
+    /// origin は、押下の時点で確定したその押下の宛先のプロセス（タップがイベント自体の宛先から決める。前面のアプリの切り替えの
+    /// 通知で更新する記録からは決めない。v0.4 第3回レビュー 重大1）。
+    /// 送るときにキー入力を受け取るプロセスが origin と違えば送らない（別のアプリで操作が実行されないように。v0.4 レビュー 重大2）。
+    /// 送るときも、origin のプロセスにだけ届ける（CGEvent.postToPid。照合の後に前面が変わっても、ほかのアプリには
+    /// 届かない。v0.4 第2回レビュー 重大1）。そのため、送り直した単押しはほかのアプリのグローバルショートカットとしては動かない。
+    /// 送れなかった・同じキーを押し続けているので送らなかったときは知らせる（v0.4 レビュー 中1）。
+    private func passThrough(_ binding: ShortcutBinding, origin: Int32) {
+        guard ShortcutValidator.sendRejection(binding.combo) == nil else { return }
+        guard let pid = PassThroughPolicy.target(origin: origin, currentFront: keyTargetPID()) else {
+            Toast.show("前面のアプリが変わったため、\(binding.combo.displayString) の単押しは送り直しませんでした", symbol: "arrow.uturn.right.circle")
             return
         }
+        report(KeyOutput.shared.sendOnce(binding.combo, toPid: pid), sending: binding.combo)
+    }
+
+    private func fire(_ binding: ShortcutBinding) {
         // パネルの表示中は、パネルの操作キー（⌘1〜9・⇧↩ など）をパネルの操作として扱う。
         // 同じキーのグローバルショートカットがあっても、画面のキー表示どおりに動かす（v0.3 レビュー 中6）
         if panel.isVisible, let cmd = PanelKeyCommand.from(combo: binding.combo) {
             panel.perform(cmd)
             return
         }
-        // 間引くのは同じバインディングの連打だけ（別のキー・別の操作は通す）
-        guard debouncer.shouldRun(binding.id.uuidString, now: ProcessInfo.processInfo.systemUptime) else { return }
+        // 間引くのは同じバインディングの連打だけ（別のキー・別の操作は通す）。アプリの巡回は速く連打して進めるので間引かない
+        // （Carbon のホットキーは押しっぱなしでも繰り返し届かない）
+        let isCycle: Bool = { if case .cycleApps = binding.action { return true } else { return false } }()
+        guard isCycle || debouncer.shouldRun(binding.id.uuidString, now: ProcessInfo.processInfo.systemUptime) else { return }
         run(binding: binding)
     }
 
@@ -215,6 +369,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard ShortcutValidator.sendRejection(combo) == nil else { NSSound.beep(); return } // 予約キー（⌘V）は送らない
             guard requireAccessibility("ショートカットを送れません") else { return }
             report(KeyOutput.shared.sendOnce(combo), sending: combo, done: ("\(combo.displayString) を送信", "keyboard"))
+        case .cycleApps(let cfg):
+            panel.hide(animated: false)
+            AppCycleService.cycle(bindingID: binding.id, config: cfg)
         }
     }
 
@@ -306,6 +463,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pause.toolTip = "ショートカットとクリップボードの取り込みを止めます（もう一度選ぶと再開）"
         menu.addItem(pause)
         pauseItem = pause
+        let pt = NSMenuItem(title: "", action: #selector(togglePassThrough), keyEquivalent: "")
+        pt.image = NSImage(systemSymbolName: "arrow.uturn.right.square", accessibilityDescription: nil)
+        pt.toolTip = "ショートカットだけを止めて、キーを前面のアプリへそのまま届けます（クリップボードの取り込みは続けます）。\(Self.passThroughMinutes) 分で自動的に戻ります"
+        menu.addItem(pt)
+        passThroughItem = pt
         menu.addItem(.separator())
         let settings = NSMenuItem(title: "設定…", action: #selector(openSettings), keyEquivalent: ",")
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
@@ -322,21 +484,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// メニューバーのアイコンを今の状態（通常 / 一時停止 / 録音中）に合わせる。SF Symbols のモノクロのテンプレート画像。
     private func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
-        let state = MenuBarState.resolve(paused: isPaused, holdingVoiceKey: KeyOutput.shared.isHolding)
+        let state = MenuBarState.resolve(paused: isPaused, holdingVoiceKey: KeyOutput.shared.isHolding,
+                                         passThrough: HotKeyCenter.shared.isPassThrough)
         let img = NSImage(systemSymbolName: state.symbolName, accessibilityDescription: state.accessibilityLabel)
         img?.isTemplate = true
         button.image = img
         button.toolTip = state.accessibilityLabel
         pauseItem?.state = isPaused ? .on : .off
         pauseItem?.title = isPaused ? "再開" : "一時停止"
+        let passing = HotKeyCenter.shared.isPassThrough
+        passThroughItem?.state = passing ? .on : .off
+        passThroughItem?.title = passing ? "素通しを終了（ショートカットを再開）" : "ショートカットを \(Self.passThroughMinutes) 分間素通し"
+        passThroughItem?.isEnabled = !isPaused
+    }
+
+    /// ショートカットの素通し: すべてのホットキーを外し、同じキーを前面のアプリ（Claude Desktop など）へそのまま届ける。
+    /// クリップボードの取り込み・カーソル速度は続ける。一定時間で自動的に戻す（戻し忘れでショートカットが効かないままにしない）。
+    @objc private func togglePassThrough() {
+        let on = !HotKeyCenter.shared.isPassThrough
+        passThroughEnd?.cancel()
+        passThroughEnd = nil
+        HotKeyCenter.shared.setPassThrough(on)
+        if on {
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, HotKeyCenter.shared.isPassThrough else { return }
+                    HotKeyCenter.shared.setPassThrough(false)
+                    self.updateStatusIcon()
+                    HUD.success("ショートカットの素通しを終了しました", symbol: "play.circle.fill")
+                }
+            }
+            passThroughEnd = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(Self.passThroughMinutes * 60), execute: work)
+        }
+        updateStatusIcon()
+        HUD.success(on ? "ショートカットを \(Self.passThroughMinutes) 分間素通しします" : "ショートカットを再開しました",
+                    symbol: on ? "arrow.uturn.right.circle.fill" : "play.circle.fill")
     }
 
     /// 一時停止: ショートカットを外し（押し続けているキーは離す）、クリップボードを取り込まない。再開で元に戻す。
+    /// タップは、設定の反映と同じ経路（applyTaps）で止める。カーソル速度のタップは、押下を止めたキーの離脱を受け取ってから
+    /// 止まる（すぐに外すと、止めた押下の離脱だけがアプリへ届く。v0.4 第3回レビュー 中3）。
     @objc private func togglePause() {
         isPaused.toggle()
         HotKeyCenter.shared.setPaused(isPaused)
         monitor.setPaused(isPaused)
-        if isPaused { CommandKanaTap.shared.stop() } else { applySettings(model.settings) }
+        if isPaused {
+            applyTaps(model.settings)
+        } else {
+            applySettings(model.settings)
+        }
         updateStatusIcon()
         HUD.success(isPaused ? "一時停止しました" : "再開しました", symbol: isPaused ? "pause.circle.fill" : "play.circle.fill")
     }
@@ -384,8 +581,20 @@ enum DemoData {
         let daily = Snippet(title: "日報の見出し", body: "## {{date}} 日報\n- 作成: {{datetime}}\n- 今日やったこと:\n- 明日やること:", keyword: "nippo", tags: ["日報", "定型"])
         snippets.insert(daily, at: 0)
         store.saveSnippets(snippets)
-        // 設定画面の見本: 自由ショートカット（テンキー・Aqua Voice・スニペット・URL・キー送出）
+        // 設定画面の見本: 自由ショートカット（アプリ巡回・テンキー・音声入力・スニペット・URL・キー送出・押し方・アプリの範囲）
         var s = AppSettings()
+        // 2 番目（--edit-binding 1）: アプリの巡回（macOS 標準のアプリ）
+        s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: 0x6B), action: .cycleApps(CycleAppsConfig(apps: [
+            CycleApp(bundleID: "com.apple.Safari", name: "Safari"),
+            CycleApp(bundleID: "com.apple.Notes", name: "メモ"),
+            CycleApp(bundleID: "com.apple.Terminal", name: "ターミナル"),
+            CycleApp(bundleID: "com.apple.iCal", name: "カレンダー"),
+            CycleApp(bundleID: "com.apple.finder", name: "Finder"),
+        ]))))
+        // 3 番目（--edit-binding 2）: ダブルタップの音声入力（Typeless）。ターミナルでは無効
+        s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.space, modifiers: KeyCombo.cmd | KeyCombo.shift),
+                                          action: .voiceInput(VoiceApp.typeless.defaultConfig), trigger: .doubleTap,
+                                          scope: AppScope(mode: .exclude, apps: [ScopedApp(bundleID: "com.apple.Terminal", name: "ターミナル")])))
         _ = ShortcutTemplate.append(ShortcutBinding.numpadPreset(), to: &s.bindings)
         s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypad4, modifiers: KeyCombo.shift),
                                           action: .expandSnippet(id: daily.id)))
@@ -396,7 +605,10 @@ enum DemoData {
         s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypadMultiply, modifiers: KeyCombo.shift),
                                           action: .openURL("https://github.com/"), enabled: false))
         s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypadEnter, modifiers: KeyCombo.shift),
-                                          action: .sendKeys(KeyCombo(keyCode: 0x24, modifiers: KeyCombo.cmd))))
+                                          action: .sendKeys(KeyCombo(keyCode: 0x24, modifiers: KeyCombo.cmd)), trigger: .longPress))
+        // カーソル速度の見本（右⌥ で加速・右⇧ で精密）
+        s.cursorSpeedRules = [CursorSpeedRule(enabled: true, keyCode: KeyCode.rightOption, multiplier: 2.5),
+                              CursorSpeedRule(enabled: true, keyCode: KeyCode.rightShift, multiplier: 0.4)]
         store.saveSettings(s)
         return paths
     }

@@ -71,7 +71,7 @@ enum ShortcutsViewMode: String, CaseIterable, Identifiable {
 
 /// Arc のサイドバーと同じ並び（一般 / クリップボード / スニペット / ショートカット / 権限）。
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, clipboard, snippets, shortcuts, permissions
+    case general, clipboard, snippets, shortcuts, pointer, permissions
     var id: String { rawValue }
 
     /// サイドバーの短いラベル
@@ -81,6 +81,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .clipboard: return "クリップボード"
         case .snippets: return "スニペット"
         case .shortcuts: return "ショートカット"
+        case .pointer: return "カーソル速度"
         case .permissions: return "権限"
         }
     }
@@ -91,6 +92,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .shortcuts: return "キーボードショートカット"
         case .snippets: return "スニペット"
         case .clipboard: return "クリップボード履歴"
+        case .pointer: return "押している間のカーソル速度"
         case .permissions: return "プライバシーと権限"
         }
     }
@@ -98,9 +100,10 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .general: return "入力・HUD・設定の共有・保存先"
-        case .shortcuts: return "テンキーや Aqua Voice を含む、自由なグローバルショートカット"
+        case .shortcuts: return "キー・押し方・操作・有効にするアプリを自由に組み合わせるグローバルショートカット"
         case .snippets: return "変数つきの定型文。パネルやショートカットからすぐコピー"
         case .clipboard: return "保存する件数・画像・保存しないアプリ"
+        case .pointer: return "キーを押している間だけ加速・減速（macOS のトラッキング速度は変えません）"
         case .permissions: return "キーの送出に使うアクセシビリティ"
         }
     }
@@ -111,6 +114,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .shortcuts: return "keyboard.fill"
         case .snippets: return "text.bubble.fill"
         case .clipboard: return "doc.on.clipboard.fill"
+        case .pointer: return "cursorarrow.motionlines"
         case .permissions: return "hand.raised.fill"
         }
     }
@@ -121,6 +125,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .shortcuts: return .blue
         case .snippets: return .purple
         case .clipboard: return .orange
+        case .pointer: return .teal
         case .permissions: return .indigo
         }
     }
@@ -150,6 +155,7 @@ struct SettingsView: View {
                     case .shortcuts: ShortcutsPane(model: model, router: router)
                     case .snippets: SnippetsPane(model: model, router: router)
                     case .clipboard: ClipboardPane(model: model)
+                    case .pointer: CursorSpeedPane(model: model)
                     case .permissions: PermissionsPane(model: model)
                     }
                 }
@@ -392,7 +398,7 @@ struct GeneralPane: View {
                 Toggle(isOn: $model.settings.showsHUD) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("発動時に HUD を表示")
-                        Text("コピー・ショートカット・Aqua Voice の呼び出し時に、画面下部へ小さなガラスのカプセルを 0.8 秒ほど出します。フォーカスは奪いません（エラーの通知はこの設定に関係なく出ます）。")
+                        Text("コピー・ショートカット・音声入力の呼び出し時に、画面下部へ小さなガラスのカプセルを 0.8 秒ほど出します。フォーカスは奪いません（エラーの通知はこの設定に関係なく出ます）。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -415,7 +421,7 @@ struct GeneralPane: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("はじめのガイド（3ステップ）")
-                        Text("アクセシビリティの確認・テンプレートの選択・ショートカットの確認").font(.caption).foregroundStyle(.secondary)
+                        Text("アクセシビリティの確認・始め方の選択・ショートカットの確認").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 LabeledContent("外観") {
@@ -442,7 +448,7 @@ struct GeneralPane: View {
                         ))
                     }
                 }
-                Text("v0.1 の「音声入力 ON/OFF」の割り当てで使う送り方です。システム設定 › キーボード › 音声入力 の「ショートカット」を同じものに設定してください。Aqua Voice などは キーボードショートカット の「音声入力を呼び出す」で設定できます。")
+                Text("v0.1 の「音声入力 ON/OFF」の割り当てで使う送り方です。システム設定 › キーボード › 音声入力 の「ショートカット」を同じものに設定してください。Typeless・Aqua Voice などは キーボードショートカット の「音声入力 / キー送出」で設定できます。")
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Text("音声入力（v0.1 の割り当て）") }
             }
@@ -821,7 +827,7 @@ struct PermissionsPane: View {
                         .foregroundStyle(trusted ? .green : .orange)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("アクセシビリティ")
-                        Text(trusted ? "許可されています（音声入力トグル・⌘ 空打ちに使います）" : "音声入力トグルと ⌘ 空打ちに必要です。使わない場合は許可しなくてかまいません")
+                        Text(trusted ? "許可されています（音声入力・キーの送出・カーソル速度・⌘ 空打ちに使います）" : "音声入力・キーの送出・カーソル速度・⌘ 空打ちに必要です。使わない場合は許可しなくてかまいません")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()

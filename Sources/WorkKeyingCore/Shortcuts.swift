@@ -194,15 +194,18 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
     case openURL(String)
     /// 任意のキーの組み合わせを送る（⌘V など予約キーは送らない）。
     case sendKeys(KeyCombo)
+    /// 登録したアプリを押すたびに順番に前面へ（v0.4。画面上側中央にアイコンの HUD を出す）
+    case cycleApps(CycleAppsConfig)
 
     public enum Kind: String, CaseIterable, Sendable {
-        case showPanel, voiceInput, activateApp, openURL, sendKeys, screenshotToClipboard, toggleDictation, expandSnippet
+        case showPanel, voiceInput, activateApp, cycleApps, openURL, sendKeys, screenshotToClipboard, toggleDictation, expandSnippet
 
         public var label: String {
             switch self {
             case .showPanel: return "クリップボード履歴パネルを開く"
-            case .voiceInput: return "音声入力を呼び出す"
+            case .voiceInput: return "音声入力 / キー送出（Typeless・Aqua Voice など）"
             case .activateApp: return "アプリを起動 / 前面に"
+            case .cycleApps: return "アプリをループ切替（巡回）"
             case .openURL: return "URL を開く"
             case .sendKeys: return "ショートカットを送る"
             case .screenshotToClipboard: return "範囲スクショ → クリップボード"
@@ -216,6 +219,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
             case .showPanel: return "magnifyingglass"
             case .voiceInput: return "waveform"
             case .activateApp: return "macwindow"
+            case .cycleApps: return "rectangle.2.swap"
             case .openURL: return "link"
             case .sendKeys: return "keyboard"
             case .screenshotToClipboard: return "camera.viewfinder"
@@ -235,6 +239,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .voiceInput: return .voiceInput
         case .openURL: return .openURL
         case .sendKeys: return .sendKeys
+        case .cycleApps: return .cycleApps
         }
     }
 
@@ -247,6 +252,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .voiceInput(let v): return v.label
         case .openURL(let u): return "URL を開く: \(u.isEmpty ? "（未設定）" : u)"
         case .sendKeys(let c): return "\(c.displayString) を送る"
+        case .cycleApps(let c): return c.label
         default: return kind.label
         }
     }
@@ -254,7 +260,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
     // MARK: 保存形式（v0.1 の自動生成の形式と同じ。activateApp の path だけ省略可）
 
     private enum CaseKey: String, CodingKey {
-        case showPanel, activateApp, screenshotToClipboard, toggleDictation, expandSnippet, voiceInput, openURL, sendKeys
+        case showPanel, activateApp, screenshotToClipboard, toggleDictation, expandSnippet, voiceInput, openURL, sendKeys, cycleApps
     }
     private enum AppKeys: String, CodingKey { case bundleID, name, path }
     private enum SnippetKeys: String, CodingKey { case id }
@@ -283,6 +289,8 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
             self = .openURL(try c.nestedContainer(keyedBy: ValueKeys.self, forKey: .openURL).decode(String.self, forKey: .value))
         case .sendKeys:
             self = .sendKeys(try c.nestedContainer(keyedBy: ValueKeys.self, forKey: .sendKeys).decode(KeyCombo.self, forKey: .value))
+        case .cycleApps:
+            self = .cycleApps(try c.nestedContainer(keyedBy: ValueKeys.self, forKey: .cycleApps).decode(CycleAppsConfig.self, forKey: .value))
         }
     }
 
@@ -309,6 +317,9 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .sendKeys(let k):
             var a = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .sendKeys)
             try a.encode(k, forKey: .value)
+        case .cycleApps(let cfg):
+            var a = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .cycleApps)
+            try a.encode(cfg, forKey: .value)
         }
     }
 
@@ -327,13 +338,53 @@ public struct ShortcutBinding: Codable, Identifiable, Hashable, Sendable {
     public var combo: KeyCombo
     public var action: ShortcutAction
     public var enabled: Bool
+    /// 押し方（v0.4。v0.3 までの設定には無く、単押し）
+    public var trigger: TriggerStyle
+    /// 有効にするアプリの範囲（v0.4。v0.3 までの設定には無く、すべてのアプリ）
+    public var scope: AppScope
 
-    public init(id: UUID = UUID(), combo: KeyCombo, action: ShortcutAction, enabled: Bool = true) {
+    public init(id: UUID = UUID(), combo: KeyCombo, action: ShortcutAction, enabled: Bool = true,
+                trigger: TriggerStyle = .single, scope: AppScope = .all) {
         self.id = id
         self.combo = combo
         self.action = action
         self.enabled = enabled
+        self.trigger = trigger
+        self.scope = scope
     }
+
+    private enum CodingKeys: String, CodingKey { case id, combo, action, enabled, trigger, scope }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        combo = try c.decode(KeyCombo.self, forKey: .combo)
+        action = try c.decode(ShortcutAction.self, forKey: .action)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        trigger = try c.decodeIfPresent(TriggerStyle.self, forKey: .trigger) ?? .single
+        scope = try c.decodeIfPresent(AppScope.self, forKey: .scope) ?? .all
+    }
+
+    /// v0.4 の項目は既定値（単押し・すべてのアプリ）なら書かない（v0.3 までと同じ形のまま）。
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(combo, forKey: .combo)
+        try c.encode(action, forKey: .action)
+        try c.encode(enabled, forKey: .enabled)
+        if trigger != .single { try c.encode(trigger, forKey: .trigger) }
+        if !scope.isAll { try c.encode(scope, forKey: .scope) }
+    }
+
+    /// v0.3 までの版では読めない・意味が変わる項目（押し方・アプリの範囲・アプリの巡回）を使っているか。
+    public var usesV04Features: Bool {
+        if trigger != .single || !scope.isAll { return true }
+        if case .cycleApps = action { return true }
+        return false
+    }
+
+    /// 今の前面のアプリで、このルールのホットキーを登録するか。
+    public func isActive(frontmostBundleID: String?) -> Bool { scope.allows(frontmostBundleID: frontmostBundleID) }
 
     /// 初期設定（新規インストール・「初期設定に戻す」）。パネルを開く ⌥Space だけ。
     /// 特定のアプリやキーボードに依存する割り当ては入れない（設定画面の「テンプレートから追加」で足せる）。

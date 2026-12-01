@@ -294,8 +294,10 @@ struct V03SettingsTransferTests {
         #expect(SettingsTransfer.parse(Data("[1,2]".utf8)) == .failure(.notJSON))
         #expect(SettingsTransfer.parse(Data(#"{"format":"other","formatVersion":1}"#.utf8)) == .failure(.wrongFormat))
         #expect(SettingsTransfer.parse(Data(#"{"format":"work-keying.settings-export"}"#.utf8)) == .failure(.wrongFormat))
-        let newer = try exportJSON([], extra: ["formatVersion": 2])
-        #expect(SettingsTransfer.parse(newer) == .failure(.unsupportedVersion(2)))
+        // v0.4 で形式 2 を追加した。この版より新しい形式は読まない
+        let future = SettingsExport.currentFormatVersion + 1
+        let newer = try exportJSON([], extra: ["formatVersion": future])
+        #expect(SettingsTransfer.parse(newer) == .failure(.unsupportedVersion(future)))
         let big = Data(repeating: 0x20, count: SettingsTransfer.maxFileBytes + 1)
         #expect(SettingsTransfer.parse(big) == .failure(.tooLarge))
         // 必須の項目が無い・型が違う
@@ -585,7 +587,7 @@ struct V03MigrationTests {
         let st = StartupState.resolve(settings: store.loadSettings(), history: store.loadHistory(), snippets: store.loadSnippets())
         #expect(st.settingsMigratedFrom == 2)
         #expect(st.saveSettingsNow && st.settingsWritable)
-        #expect(st.settings.version == 3)
+        #expect(st.settings.version == AppSettings.currentVersion) // v0.4 では 4（v0.2 → 最新へ一度に移行）
         #expect(st.settings.onboardingCompleted)
         #expect(st.settings.showsHUD)
         #expect(st.settings.historyLimit == 500 && st.settings.bindings.count == 5)
@@ -614,9 +616,9 @@ struct V03MigrationTests {
         #expect(back2.onboardingCompleted && !back2.showsHUD)
     }
 
-    @Test("v0.2 は v0.3 の設定を「新しい版」として上書きしない（version が上がっている）")
+    @Test("v0.2 は v0.3 以降の設定を「新しい版」として上書きしない（version が上がっている）")
     func v02TreatsV03AsNewer() {
-        #expect(AppSettings.currentVersion == 3)
+        #expect(AppSettings.currentVersion >= 3)
         #expect(AppSettings.currentVersion > 2)
     }
 

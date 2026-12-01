@@ -24,6 +24,9 @@ codesign --verify --deep --strict --verbose=2 "$APP"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 BUILT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 [ "$BUILT_VERSION" = "$VERSION" ] || { echo "version mismatch: app=$BUILT_VERSION VERSION=$VERSION" >&2; exit 1; }
+# アプリアイコンを同梱していること（Resources/AppIcon.icns → Info.plist の CFBundleIconFile）
+[ -f "$APP/Contents/Resources/AppIcon.icns" ] || { echo "AppIcon.icns missing in app (scripts/build-icon.sh で作成)" >&2; exit 1; }
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$APP/Contents/Info.plist")" = "AppIcon" ] || { echo "CFBundleIconFile missing" >&2; exit 1; }
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/work-keying-dmg.XXXXXX")"
 MOUNT="$(mktemp -d "${TMPDIR:-/tmp}/work-keying-mnt.XXXXXX")"

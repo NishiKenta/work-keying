@@ -5,7 +5,7 @@ import WorkKeyingCore
 
 /// 初回起動時（設定未完了時）だけ開く、3ステップの軽いオンボーディング。
 ///
-/// ① アクセシビリティ権限の確認と、システム設定を開く案内 ② テンプレートの選択（標準 / 外付けテンキー＋Aqua Voice）
+/// ① アクセシビリティ権限の確認と、システム設定を開く案内 ② 始め方の選択（ゼロから自分で組む / サンプルから始める）
 /// ③ 完了とショートカットの確認。いつでもスキップでき（ウィンドウを閉じてもスキップ扱い）、設定 › 一般 から再表示できる。
 @MainActor
 final class OnboardingController: NSObject, NSWindowDelegate {
@@ -45,7 +45,7 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         let added = model.completeOnboarding(template: template)
         window?.close()
         if template != nil {
-            HUD.success(added > 0 ? "テンプレートから \(added) 件のショートカットを追加しました" : "設定を保存しました", symbol: "checkmark.seal.fill")
+            HUD.success(added > 0 ? "サンプルから \(added) 件のショートカットを追加しました" : "設定を保存しました", symbol: "checkmark.seal.fill")
         }
     }
 
@@ -134,7 +134,7 @@ struct OnboardingView: View {
     // ① アクセシビリティ
     private var permissionStep: some View {
         VStack(alignment: .leading, spacing: 16) {
-            title("アクセシビリティ権限", "音声入力の呼び出し（Aqua Voice など）・ショートカットの送出・⌘ 空打ちで英数/かな を使うときに必要です。クリップボード履歴とスニペットのコピーだけなら、許可しなくても使えます。")
+            title("アクセシビリティ権限", "音声入力の呼び出し（Typeless・Aqua Voice など）・キーの送出・カーソル速度の変更・⌘ 空打ちで英数/かな を使うときに必要です。クリップボード履歴とスニペットのコピーだけなら、許可しなくても使えます。")
             HStack(spacing: 14) {
                 Image(systemName: trusted.value ? "checkmark.shield.fill" : "hand.raised.fill")
                     .font(.system(size: 30))
@@ -160,10 +160,10 @@ struct OnboardingView: View {
         }
     }
 
-    // ② テンプレート
+    // ② 始め方（v0.4: 自分で組むのが主。サンプルは補助）
     private var templateStep: some View {
         VStack(alignment: .leading, spacing: 16) {
-            title("テンプレートを選ぶ", "よく使う割り当てを入れておきます。後から 設定 › ショートカット でいつでも変えられます。")
+            title("始め方を選ぶ", "Work Keying は、キー・押し方・操作（アプリ巡回・音声入力・キー送出など）を自由に組み合わせて使います。まずはシンプルに始めて、設定 › ショートカット の「＋ ルールを追加」で自分好みに組むのがおすすめです。")
             GlassContainer(spacing: 10) {
                 VStack(spacing: 10) {
                     ForEach(OnboardingTemplate.allCases) { t in templateCard(t) }
@@ -178,7 +178,7 @@ struct OnboardingView: View {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) { template.value = t }
         } label: {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: t == .standard ? "magnifyingglass" : "square.grid.3x3.fill")
+                Image(systemName: t == .standard ? "plus.square.dashed" : "square.grid.3x3.fill")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
                     .frame(width: 28)
@@ -207,7 +207,7 @@ struct OnboardingView: View {
     private var doneStep: some View {
         let bindings = result(template.value)
         return VStack(alignment: .leading, spacing: 14) {
-            title("準備ができました", "次のショートカットで使えます。パネルでは ⌘1〜⌘9 で上位をすぐコピー、⇧↩ で書式なしコピーができます。")
+            title("準備ができました", "次のショートカットで使えます。パネルでは ⌘1〜⌘9 で上位をすぐコピー、⇧↩ で書式なしコピーができます。ルールは 設定 › ショートカット の「＋ ルールを追加」でいつでも足せます。")
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(bindings) { b in
                     HStack(spacing: 10) {

@@ -145,6 +145,7 @@ public extension ShortcutAction {
             }
             return "URL"
         case .sendKeys(let c): return c.displayString
+        case .cycleApps(let c): return c.apps.isEmpty ? "巡回" : "巡回 \(c.apps.count)"
         }
     }
 }

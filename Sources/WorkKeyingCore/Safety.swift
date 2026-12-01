@@ -68,6 +68,12 @@ public extension AppSettings {
         if case .combo(let c) = s.dictationTrigger, ShortcutValidator.isReserved(c) { s.dictationTrigger = .doubleControl }
         // 件数は設定画面と同じ範囲に収める（履歴 JSON の大きさの上限を保つため）
         s.historyLimit = min(max(s.historyLimit, AppSettings.historyLimitRange.lowerBound), AppSettings.historyLimitRange.upperBound)
+        // カーソル速度は範囲内の倍率・件数の上限まで（v0.4）
+        s.cursorSpeedRules = Array(s.cursorSpeedRules.prefix(CursorSpeedRule.maxRules)).map { r in
+            var r = r
+            r.multiplier = CursorSpeedRule.clamp(r.multiplier)
+            return r
+        }
         return s
     }
 }

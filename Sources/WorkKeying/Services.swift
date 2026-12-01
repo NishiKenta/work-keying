@@ -298,6 +298,24 @@ enum KeySender {
         }
     }
 
+    /// キーを1回押す（key-down + key-up）を、指定したプロセスにだけ届ける（CGEvent.postToPid）。
+    /// HID のストリームには流さないので、送るまでに前面のアプリが変わっても、ほかのアプリには届かない
+    /// （ダブルタップ・長押しの単押しの送り直し。v0.4 第2回レビュー 重大1）。両方のイベントを作れたときだけ送る。
+    fileprivate static func post(combo: KeyCombo, toPid pid: pid_t) -> Bool {
+        guard AXIsProcessTrusted(), pid > 0, !KeyCode.modifierKeys.contains(combo.keyCode) else { return false }
+        let src = CGEventSource(stateID: .combinedSessionState)
+        let flags = cgFlags(fromCarbon: combo.modifiers)
+        var events: [CGEvent] = []
+        for down in [true, false] {
+            guard let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(combo.keyCode), keyDown: down) else { return false }
+            e.flags = flags
+            e.setIntegerValueField(.eventSourceUserData, value: syntheticMark)
+            events.append(e)
+        }
+        for e in events { e.postToPid(pid) }
+        return true
+    }
+
     /// キーを押す・離す（押しっぱなしの送出用）。修飾キー単体は flagsChanged で送る。
     /// 送れなかった（イベントを作れない・アクセシビリティが未許可）ときは false。
     fileprivate static func press(_ combo: KeyCombo, down: Bool) -> Bool {
@@ -392,6 +410,12 @@ final class KeyOutput {
     func sendOnce(_ combo: KeyCombo) -> Outcome {
         if let held = held(sameKeyAs: combo) { return .blocked(held) }
         return KeySender.post(combo: combo) ? .sent : .failed
+    }
+
+    /// キーを1回押す（key-down + key-up）を、指定したプロセスにだけ届ける（単押しの送り直し）。
+    func sendOnce(_ combo: KeyCombo, toPid pid: pid_t) -> Outcome {
+        if let held = held(sameKeyAs: combo) { return .blocked(held) }
+        return KeySender.post(combo: combo, toPid: pid) ? .sent : .failed
     }
 
     /// 「Control キーを2回押す」を送る。2回目は少し後に送るので、送る時点でもう一度確かめる
@@ -599,9 +623,23 @@ final class CopyService {
 
 // MARK: - グローバルホットキー（Carbon。アクセシビリティ権限なしで動く）
 
+/// ショートカットの受け取り口。
+///
+/// - 単押しのルールは Carbon のホットキーを排他で登録する（ほかのアプリの同じホットキーへは通知させない）。ほかのアプリが
+///   先に排他で登録していたら失敗として表示し、次の同期で登録し直す（共有での登録には切り替えない。v0.4 第2回レビュー 中1）
+/// - ダブルタップ・長押しのルールは Carbon に登録せず、GestureKeyTap（HID の段階のイベントタップ）で扱う
+/// - 前面のアプリに合わせて登録を差し替える（アプリ別の有効範囲。「指定アプリでは無効」のアプリにはキーがそのまま届く）
+/// - 一時停止・素通し・キーの記録の間は、どの受け取り口もキーを取り込まない（onCaptureChange でカーソル速度にも伝える）
 @MainActor
 final class HotKeyCenter: ObservableObject {
-    private var refs: [EventHotKeyRef] = []
+    private struct Registered {
+        let ref: EventHotKeyRef
+        let regID: UInt32
+        let binding: ShortcutBinding
+    }
+
+    /// 登録中のキー → 登録
+    private var registered: [KeyCombo: Registered] = [:]
     /// 登録 ID → 割り当て。ID は登録のたびに増やし使い回さない（登録し直す前のイベントを新しいルールに対応付けない）
     private var registry = HotKeyRegistry<ShortcutBinding>()
     /// 今あるスニペットの ID（削除済みのスニペットを指すルールは登録しない）
@@ -609,73 +647,145 @@ final class HotKeyCenter: ObservableObject {
     private var handlerInstalled = false
     /// 押した（true）・離した（false）。離した通知はホールド式の音声入力で使う
     var onAction: ((ShortcutBinding, Bool) -> Void)?
-    /// 登録を外す直前（押し続けているキーを離すため）
+    /// すべての登録を外す直前（押し続けているキーを離すため）
     var willUnregister: (() -> Void)?
-    /// macOS が登録を拒否した割り当て（設定画面に表示する。設定上の衝突とは別）
-    @Published private(set) var failedIDs: Set<UUID> = []
+    /// 1つのルールの登録を外した（前面のアプリが変わった・設定を変えた）。そのルールが押し続けているキーを離すため
+    var didUnregisterBinding: ((UUID) -> Void)?
+    /// キーを取り込むか（一時停止・素通し・キーの記録の間は false）が変わった
+    var onCaptureChange: ((Bool) -> Void)?
+    /// 前面のアプリ（アプリ別の有効範囲の判定・送り直し先の確認に使う）
+    var frontmost: () -> (bundleID: String?, pid: Int32) = {
+        let app = NSWorkspace.shared.frontmostApplication
+        return (app?.bundleIdentifier, app?.processIdentifier ?? 0)
+    }
+    /// macOS が登録を拒否した割り当てと、その理由（設定画面に表示する。設定上の衝突とは別）
+    @Published private(set) var failures: [UUID: String] = [:]
+    var failedIDs: Set<UUID> { Set(failures.keys) }
+    /// ダブルタップ・長押しのルールがあるのに、イベントタップを使えない（アクセシビリティが未許可）
+    @Published private(set) var gestureUnavailable = false
     /// ホットキーの受け取り口を用意できなかった（すべてのショートカットが反応しない）
     @Published private(set) var handlerFailed = false
     /// キーの録音中は登録しない。録音が終わったら最後の設定で登録し直す
     private(set) var isSuspended = false
     /// 一時停止中（メニューバーの「一時停止」）は登録しない。再開で最後の設定を登録し直す
     private(set) var isPaused = false
+    /// 素通し中（メニューバーの「ショートカットを素通し」。キーはそのまま前面のアプリへ届く）
+    @Published private(set) var isPassThrough = false
     private var lastSettings: AppSettings?
 
     static let shared = HotKeyCenter()
+
+    /// キーを取り込まない状態か（録音中・一時停止中・素通し中）
+    var isBlocked: Bool { isSuspended || isPaused || isPassThrough }
+
+    /// このルールを今も実行してよいか（取り込みを止めていない・今の設定に同じ内容で残っていて実行できる）。
+    /// 押下・タイマーが届いた時点で確かめ、無効化・削除・変更された古いルールでは発動しない（v0.4 第2回レビュー 中2）。
+    func isCurrent(_ b: ShortcutBinding) -> Bool {
+        guard !isBlocked, let lastSettings else { return false }
+        return b.isStillCurrent(in: lastSettings, snippetIDs: lastSnippetIDs)
+    }
 
     /// 問題（予約キー・合成キーとの衝突・重複・危険な URL など）のある割り当ては登録しない（ShortcutValidator.isRunnable）。
     func register(_ settings: AppSettings, snippetIDs: Set<UUID>? = nil) {
         lastSettings = settings
         if let snippetIDs { lastSnippetIDs = snippetIDs }
-        guard !isSuspended, !isPaused else { return } // 録音中・一時停止中は登録しない（終わったら登録し直す）
+        sync()
+    }
+
+    /// 今の設定・前面のアプリで登録すべきものに合わせる（変わったキーだけを外す・登録する）。
+    func sync() {
+        guard let settings = lastSettings else { return }
+        let front = frontmost()
+        var runnable: [ShortcutBinding] = []
+        var claimed = Set<KeyCombo>()
+        for b in settings.bindings where ShortcutValidator.isRunnable(b, in: settings, snippetIDs: lastSnippetIDs) && !claimed.contains(b.combo) {
+            claimed.insert(b.combo) // 範囲外でも、同じキーの下のルールに譲らない（上にあるものが有効、の規則のまま）
+            runnable.append(b)
+        }
+        let gestures = runnable.filter(\.usesEventTap)
+        // ダブルタップ・長押し（範囲の判定はタップの中で、押した時点の前面のアプリで行う）
+        let tapOK = GestureKeyTap.shared.apply(rules: isBlocked ? [] : gestures, enabled: !isBlocked, front: front)
+        let unavailable = !isBlocked && !gestures.isEmpty && !tapOK
+        if gestureUnavailable != unavailable { gestureUnavailable = unavailable }
+        guard !isBlocked else { return }
         installHandlerIfNeeded()
-        unregisterAll()
-        var failed = Set<UUID>()
-        var seen = Set<KeyCombo>()
-        for b in settings.bindings where ShortcutValidator.isRunnable(b, in: settings, snippetIDs: lastSnippetIDs) && !seen.contains(b.combo) {
-            seen.insert(b.combo)
-            var ref: EventHotKeyRef?
+        var desired: [KeyCombo: ShortcutBinding] = [:]
+        for b in runnable where !b.usesEventTap && b.isActive(frontmostBundleID: front.bundleID) { desired[b.combo] = b }
+        for (combo, r) in registered where desired[combo] != r.binding {
+            unregister(combo)
+        }
+        let ids = Set(runnable.map(\.id))
+        var newFailures = failures.filter { ids.contains($0.key) }
+        for (combo, b) in desired where registered[combo] == nil {
             let id = registry.add(b)
-            let hkID = EventHotKeyID(signature: OSType(0x574B_4559), id: id) // 'WKEY'
-            let status = RegisterEventHotKey(b.combo.keyCode, b.combo.modifiers, hkID, GetApplicationEventTarget(), 0, &ref)
-            if status == noErr, let ref {
-                refs.append(ref)
-            } else {
+            let r = registerHotKey(combo, id: id)
+            if let message = ConflictHints.registrationFailure(status: Int32(r.status)) {
+                // 失敗したキーは登録しないまま。次の同期（前面のアプリの切り替え・設定の変更）でもう一度試す
                 registry.remove(id)
-                failed.insert(b.id)
+                newFailures[b.id] = message
+            } else if let ref = r.ref {
+                registered[combo] = Registered(ref: ref, regID: id, binding: b)
+                newFailures[b.id] = nil
             }
         }
-        if failedIDs != failed { failedIDs = failed }
+        if failures != newFailures { failures = newFailures }
+    }
+
+    /// 排他で登録する（ほかのアプリの同じホットキーへは通知させない。ほかのアプリが先に排他で登録していれば失敗する）。
+    private func registerHotKey(_ combo: KeyCombo, id: UInt32) -> (status: OSStatus, ref: EventHotKeyRef?) {
+        var ref: EventHotKeyRef?
+        let hkID = EventHotKeyID(signature: OSType(0x574B_4559), id: id) // 'WKEY'
+        let options = OptionBits(kEventHotKeyExclusive)
+        let status = RegisterEventHotKey(combo.keyCode, combo.modifiers, hkID, GetApplicationEventTarget(), options, &ref)
+        return (status, status == noErr ? ref : nil)
+    }
+
+    /// 1つのキーの登録を外す。
+    private func unregister(_ combo: KeyCombo) {
+        guard let r = registered.removeValue(forKey: combo) else { return }
+        UnregisterEventHotKey(r.ref)
+        registry.remove(r.regID)
+        didUnregisterBinding?(r.binding.id)
     }
 
     /// 一時停止する（すべてのホットキーを外し、押し続けているキーを離す）・再開する（最後の設定で登録し直す）。
     func setPaused(_ paused: Bool) {
         guard paused != isPaused else { return }
         isPaused = paused
-        if paused {
-            unregisterAll()
-        } else if !isSuspended, let lastSettings {
-            register(lastSettings)
-        }
+        blockedChanged()
     }
 
-    /// 設定画面でキーを記録している間は、すべてのホットキーを外す。
+    /// 素通しにする（すべてのショートカットを外し、キーを前面のアプリへそのまま届ける）・やめる。
+    func setPassThrough(_ on: Bool) {
+        guard on != isPassThrough else { return }
+        isPassThrough = on
+        blockedChanged()
+    }
+
+    /// 設定画面でキーを記録している間は、すべてのショートカットを外す。
     func suspend() {
+        guard !isSuspended else { return }
         isSuspended = true
-        unregisterAll()
+        blockedChanged()
     }
 
     /// 記録が終わった。最後の設定で登録し直す。
     func resume() {
         guard isSuspended else { return }
         isSuspended = false
-        if !isPaused, let lastSettings { register(lastSettings) }
+        blockedChanged()
+    }
+
+    private func blockedChanged() {
+        if isBlocked { unregisterAll() }
+        sync()
+        onCaptureChange?(!isBlocked)
     }
 
     private func unregisterAll() {
         willUnregister?()
-        for r in refs { UnregisterEventHotKey(r) }
-        refs.removeAll()
+        for (_, r) in registered { UnregisterEventHotKey(r.ref) }
+        registered.removeAll()
         registry.removeAll()
     }
 
@@ -817,8 +927,13 @@ enum AppLocator {
         AppResolver(lookupBundleID: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
                     bundleIDAt: { Bundle(url: $0)?.bundleIdentifier },
                     exists: { FileManager.default.fileExists(atPath: $0.path) },
-                    searchDirectories: searchDirectories)
+                    searchDirectories: searchDirectories,
+                    isBundle: isBundleDirectory)
     }
+
+    /// アプリのバンドルの実体か（リンクをたどった先のフォルダで、Info.plist がアプリのものとして読め、実行ファイルがある。
+    /// Info.plist があるだけでは認めない。v0.4 第3回レビュー 中4）
+    nonisolated static func isBundleDirectory(_ url: URL) -> Bool { AppBundleCheck.isApplicationBundle(at: url) }
 
     static func url(bundleID: String, name: String, path: String = "") -> URL? {
         resolver.resolve(bundleID: bundleID, name: name, path: path)
@@ -847,7 +962,7 @@ enum AppLocator {
             completion(app.activate(options: [.activateAllWindows]) ? nil : "\(displayName(name, bundleID)) を前面にできませんでした")
             return
         }
-        open(bundleID: bundleID, name: name, path: path, activates: true, completion: completion)
+        open(bundleID: bundleID, name: name, path: path, activates: true) { _, error in completion(error) }
     }
 
     /// 既に前面なら隠す（もう一度押すと元のアプリに戻れる）。それ以外は前面に出す。失敗は通知する。
@@ -863,16 +978,22 @@ enum AppLocator {
 
     /// 前面にせずに起動する（音声入力アプリをキーで呼び出す前の準備）。
     static func launchInBackground(bundleID: String, name: String, completion: @escaping @MainActor (String?) -> Void) {
-        open(bundleID: bundleID, name: name, path: "", activates: false, completion: completion)
+        open(bundleID: bundleID, name: name, path: "", activates: false) { _, error in completion(error) }
+    }
+
+    /// 前面にせずに起動し、起動したアプリを返す（アプリの巡回: 前面にするかは呼び出し側が、最新の要求かを確かめてから決める）。
+    static func launch(bundleID: String, name: String, path: String, completion: @escaping @MainActor (NSRunningApplication?, String?) -> Void) {
+        open(bundleID: bundleID, name: name, path: path, activates: false, completion: completion)
     }
 
     static func displayName(_ name: String, _ bundleID: String) -> String {
         name.isEmpty ? (bundleID.isEmpty ? "アプリ" : bundleID) : name
     }
 
-    private static func open(bundleID: String, name: String, path: String, activates: Bool, completion: @escaping @MainActor (String?) -> Void) {
+    private static func open(bundleID: String, name: String, path: String, activates: Bool,
+                             completion: @escaping @MainActor (NSRunningApplication?, String?) -> Void) {
         guard let url = url(bundleID: bundleID, name: name, path: path) else {
-            completion("\(displayName(name, bundleID)) が見つかりません\(bundleID.isEmpty ? "" : "（Bundle ID \(bundleID) のアプリ）")")
+            completion(nil, "\(displayName(name, bundleID)) が見つかりません\(bundleID.isEmpty ? "" : "（Bundle ID \(bundleID) のアプリ）")")
             return
         }
         let cfg = NSWorkspace.OpenConfiguration()
@@ -886,9 +1007,9 @@ enum AppLocator {
                 // 起動したアプリが、解決した場所・Bundle ID のものかを確かめる（違えば成功として扱わない）
                 let ok = AppResolver.launchMatches(requested: url, bundleID: bundleID,
                                                    launchedURL: app.bundleURL, launchedBundleID: app.bundleIdentifier)
-                completion(ok ? nil : "\(label) として起動したアプリが、指定した場所・Bundle ID のものか確認できませんでした")
+                completion(ok ? app : nil, ok ? nil : "\(label) として起動したアプリが、指定した場所・Bundle ID のものか確認できませんでした")
             } catch {
-                completion("\(label) を起動できませんでした（\(error.localizedDescription)）")
+                completion(nil, "\(label) を起動できませんでした（\(error.localizedDescription)）")
             }
         }
     }

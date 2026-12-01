@@ -1,11 +1,70 @@
 import Foundation
 
-// MARK: - 音声入力（Aqua Voice など）の呼び出し方
+// MARK: - 音声入力 / キー送出（Typeless・Aqua Voice・Superwhisper・macOS 標準・任意のアプリ）
+
+/// 呼び出す音声入力アプリの種類（v0.4）。特定のアプリに固定せず、どれでも同じ仕組み（アプリ側のキーを代わりに送る）で呼び出す。
+public enum VoiceApp: String, Codable, CaseIterable, Sendable {
+    case typeless, aquaVoice, superwhisper, macOS, custom
+
+    public var title: String {
+        switch self {
+        case .typeless: return "Typeless"
+        case .aquaVoice: return "Aqua Voice"
+        case .superwhisper: return "Superwhisper"
+        case .macOS: return "macOS 標準"
+        case .custom: return "任意のアプリ"
+        }
+    }
+
+    /// アプリを探す名前（/Applications の .app の名前）。macOS 標準・任意のアプリは空。
+    public var searchName: String {
+        switch self {
+        case .typeless: return "Typeless"
+        case .aquaVoice: return VoiceInputConfig.aquaVoiceName
+        case .superwhisper: return "superwhisper"
+        case .macOS, .custom: return ""
+        }
+    }
+
+    /// アプリ側の既定の呼び出し方（アプリの設定で変えている場合は、送るキーを合わせる）。
+    public var defaultConfig: VoiceInputConfig {
+        switch self {
+        case .typeless: return VoiceInputConfig(appName: searchName, method: .hold, key: .fnKey, launchIfNeeded: true, app: .typeless)
+        case .aquaVoice: return VoiceInputConfig(appName: searchName, method: .hold, key: .fnKey, launchIfNeeded: true, app: .aquaVoice)
+        case .superwhisper:
+            return VoiceInputConfig(appName: searchName, method: .tap, key: KeyCombo(keyCode: KeyCode.space, modifiers: KeyCombo.option),
+                                    launchIfNeeded: true, app: .superwhisper)
+        case .macOS: return VoiceInputConfig(appName: "", method: .systemDictation, launchIfNeeded: false, app: .macOS)
+        case .custom:
+            return VoiceInputConfig(appName: "", method: .tap, key: KeyCombo(keyCode: KeyCode.rightOption), launchIfNeeded: false, app: .custom)
+        }
+    }
+
+    public var guide: String {
+        switch self {
+        case .typeless: return "Typeless の既定は「Fn を押している間だけ音声入力」です。Typeless 側でキーを変えたら、下の「送るキー」も同じにしてください。"
+        case .aquaVoice: return "Aqua Voice の既定は Fn です。Aqua Voice 側が押しっぱなし式なら「ホールド」、押すたびに切り替える式なら「トグル」を選びます。"
+        case .superwhisper: return "Superwhisper の録音キー（アプリの設定で決めたもの。例: ⌥Space）を「送るキー」に記録してください。"
+        case .macOS: return "システム設定 › キーボード › 音声入力 のショートカットを「Control キーを2回押す」にしてください。"
+        case .custom: return "使っている音声入力アプリ（またはキーを送りたいアプリ）の名前と、そのアプリに設定したキーを指定します。"
+        }
+    }
+
+    /// v0.3 までの設定（app の項目が無い）から種類を推定する（v0.3 → v0.4 の移行）。
+    public static func infer(appName: String, bundleID: String, method: VoiceInputConfig.Method) -> VoiceApp {
+        if method == .systemDictation { return .macOS }
+        let n = (appName + " " + bundleID).lowercased()
+        if n.contains("typeless") { return .typeless }
+        if n.contains("aqua") { return .aquaVoice }
+        if n.contains("superwhisper") { return .superwhisper }
+        return .custom
+    }
+}
 
 /// 音声入力アプリの呼び出し設定。
 ///
-/// Aqua Voice の Mac 版は既定で Fn キーで音声入力を始める（アプリ側で押しっぱなし・トグルや別のキーに変えられる）。
-/// Work Keying は「アプリ側に設定したキー」を代わりに送る。外付けテンキーの ⇧Num1 などで呼び出せるようにするためのもの。
+/// 音声入力アプリ（Typeless・Aqua Voice など）の多くは Fn などのキーで音声入力を始める（アプリ側で押しっぱなし・トグルや
+/// 別のキーに変えられる）。Work Keying は「アプリ側に設定したキー」を代わりに送る。外付けテンキーの ⇧Num1 などで呼び出せる。
 public struct VoiceInputConfig: Codable, Hashable, Sendable {
     public enum Method: String, Codable, CaseIterable, Sendable {
         /// トリガーを押すたびに key を1回押して離す（アプリ側がトグル式のとき）
@@ -36,21 +95,26 @@ public struct VoiceInputConfig: Codable, Hashable, Sendable {
     public var key: KeyCombo
     /// キーを送る前に、アプリが起動していなければ（前面にせず）起動する。
     public var launchIfNeeded: Bool
+    /// 呼び出すアプリの種類（v0.4）。v0.3 までの設定には無く、アプリ名・呼び出し方から推定する
+    public var app: VoiceApp
 
     public static let aquaVoiceName = "Aqua Voice"
 
+    /// 既定値は v0.3 までと同じ（Aqua Voice・Fn・押しっぱなし）。項目が欠けた設定ファイルを同じ意味で読むため。
+    /// 新しく作るルールは `VoiceApp.defaultConfig`（Typeless など、選んだアプリの既定）を使う。
     public init(appName: String = VoiceInputConfig.aquaVoiceName, bundleID: String = "", method: Method = .hold,
-                key: KeyCombo = .fnKey, launchIfNeeded: Bool = true) {
+                key: KeyCombo = .fnKey, launchIfNeeded: Bool = true, app: VoiceApp? = nil) {
         self.appName = appName
         self.bundleID = bundleID
         self.method = method
         self.key = key
         self.launchIfNeeded = launchIfNeeded
+        self.app = app ?? VoiceApp.infer(appName: appName, bundleID: bundleID, method: method)
     }
 
-    private enum CodingKeys: String, CodingKey { case appName, bundleID, method, key, launchIfNeeded }
+    private enum CodingKeys: String, CodingKey { case appName, bundleID, method, key, launchIfNeeded, app }
 
-    /// 項目が欠けていても既定値で補う（将来の項目追加でも壊れないように）。
+    /// 項目が欠けていても既定値で補う（将来の項目追加でも壊れないように）。app が無い（v0.3 まで）ときは推定する。
     public init(from decoder: Decoder) throws {
         let d = VoiceInputConfig()
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -59,6 +123,7 @@ public struct VoiceInputConfig: Codable, Hashable, Sendable {
         method = try c.decodeIfPresent(Method.self, forKey: .method) ?? d.method
         key = try c.decodeIfPresent(KeyCombo.self, forKey: .key) ?? d.key
         launchIfNeeded = try c.decodeIfPresent(Bool.self, forKey: .launchIfNeeded) ?? d.launchIfNeeded
+        app = try c.decodeIfPresent(VoiceApp.self, forKey: .app) ?? VoiceApp.infer(appName: appName, bundleID: bundleID, method: method)
     }
 
     /// キーを送る方式か。
@@ -86,6 +151,15 @@ public struct VoiceInputConfig: Codable, Hashable, Sendable {
     }
 
     public static let presets: [Preset] = [
+        Preset(id: "typeless-fn-hold", title: "Typeless（Fn 押しっぱなし）",
+               detail: "トリガーを押している間だけ Fn を押し続けます。Typeless の既定（Fn）のまま使えます。",
+               config: VoiceApp.typeless.defaultConfig),
+        Preset(id: "typeless-fn-tap", title: "Typeless（Fn トグル）",
+               detail: "トリガーを押すたびに Fn を1回押します。Typeless 側を押すたびに切り替える設定にしているとき。",
+               config: VoiceInputConfig(appName: "Typeless", method: .tap, app: .typeless)),
+        Preset(id: "superwhisper-toggle", title: "Superwhisper（⌥Space トグル）",
+               detail: "トリガーを押すたびに ⌥Space を送ります。Superwhisper 側の録音キーを変えている場合は、送るキーを合わせてください。",
+               config: VoiceApp.superwhisper.defaultConfig),
         Preset(id: "aqua-fn-hold", title: "Aqua Voice（Fn 押しっぱなし）",
                detail: "トリガーを押している間だけ Fn を押し続けます。Aqua Voice の既定（Fn）のまま使えます。",
                config: VoiceInputConfig(method: .hold)),
@@ -101,8 +175,8 @@ public struct VoiceInputConfig: Codable, Hashable, Sendable {
         Preset(id: "mac-dictation", title: "macOS の音声入力（Control 2回）",
                detail: "システム設定 › キーボード › 音声入力 のショートカットを「Control キーを2回押す」にしてください。",
                config: VoiceInputConfig(appName: "", method: .systemDictation, launchIfNeeded: false)),
-        Preset(id: "other-app", title: "ほかの音声入力アプリ（任意のキー）",
-               detail: "Superwhisper などのアプリ名と、そのアプリに設定したキーを指定します。",
+        Preset(id: "other-app", title: "任意のアプリ（任意のキー）",
+               detail: "音声入力アプリなどの名前と、そのアプリに設定したキーを指定します（キーを送るだけの用途にも使えます）。",
                config: VoiceInputConfig(appName: "", method: .tap, key: KeyCombo(keyCode: KeyCode.rightOption), launchIfNeeded: false)),
     ]
 }
@@ -244,7 +318,8 @@ public enum URLActionPolicy {
 
 /// 設定画面に出す、割り当てごとの問題。error は登録しない（実行しない）、warning は登録するが注意を出す。
 public struct ShortcutIssue: Hashable, Sendable {
-    public enum Level: Sendable { case error, warning }
+    /// error は登録しない、warning は注意、info は優しいヒント（v0.4: 他アプリとの被りなど）
+    public enum Level: Sendable { case error, warning, info }
     public let level: Level
     public let message: String
     public init(_ level: Level, _ message: String) {
@@ -310,7 +385,36 @@ public extension ShortcutValidator {
             if let snippetIDs, !snippetIDs.contains(id) {
                 out.append(.init(.error, "対象のスニペットが削除されているため実行しません（別のスニペットを選んでください）"))
             }
+        case .cycleApps(let cfg):
+            out += cycleIssues(cfg)
         default: break
+        }
+        // アプリの範囲（v0.4）
+        switch b.scope.mode {
+        case .all: break
+        case .exclude:
+            if b.scope.apps.isEmpty { out.append(.init(.info, "除外するアプリが未指定です（すべてのアプリで有効のまま）")) }
+        case .only:
+            if b.scope.apps.isEmpty { out.append(.init(.error, "有効にするアプリを1つ以上選んでください（今はどのアプリでも動きません）")) }
+        }
+        // 他アプリ・macOS 標準との被り（単押しのときだけ。ダブルタップ・長押しなら単押しはそのアプリへ届く）
+        if b.trigger == .single, b.scope.mode != .only, !isReserved(b.combo), let hint = ConflictHints.message(for: b.combo) {
+            out.append(.init(.info, hint))
+        }
+        return out
+    }
+
+    /// アプリの巡回の設定の問題（2〜8 個・アプリを特定できること）。
+    static func cycleIssues(_ cfg: CycleAppsConfig) -> [ShortcutIssue] {
+        var out: [ShortcutIssue] = []
+        if cfg.apps.count < CycleAppsConfig.minApps {
+            out.append(.init(.error, "巡回するアプリを \(CycleAppsConfig.minApps) 個以上登録してください（今は \(cfg.apps.count) 個）"))
+        }
+        if cfg.apps.count > CycleAppsConfig.maxApps {
+            out.append(.init(.error, "巡回できるアプリは \(CycleAppsConfig.maxApps) 個までです（今は \(cfg.apps.count) 個）"))
+        }
+        if cfg.apps.contains(where: { !$0.isIdentified }) {
+            out.append(.init(.error, "名前も Bundle ID も無いアプリがあります。選び直してください"))
         }
         return out
     }
@@ -355,11 +459,18 @@ public struct ShortcutTemplate: Identifiable, Sendable {
                          detail: "⌥Space = パネル、Home = ターミナル、PgUp = Chrome、PgDn = 範囲スクショ、End = 音声入力",
                          make: { ShortcutBinding.flowLite84Preset() }),
         ShortcutTemplate(id: "numpad-shift", title: "外付けテンキー（⇧ + テンキー）",
-                         detail: "⇧Num0 = パネル、⇧Num1 = Aqua Voice（Fn 押しっぱなし）、⇧Num2 = Chrome、⇧Num3 = 範囲スクショ、⇧Num+ = ⌘⇧4 を送る",
+                         detail: "⇧Num0 = パネル、⇧Num1 = 音声入力（Fn 押しっぱなし）、⇧Num2 = Chrome、⇧Num3 = 範囲スクショ、⇧Num+ = ⌘⇧4 を送る",
                          make: { ShortcutBinding.numpadPreset() }),
-        ShortcutTemplate(id: "aqua-voice", title: "Aqua Voice（F13）",
-                         detail: "F13 を押している間 Fn を押し続けて、Aqua Voice で音声入力します",
-                         make: { [ShortcutBinding(combo: KeyCombo(keyCode: 0x69), action: .voiceInput(VoiceInputConfig(method: .hold)))] }),
+        ShortcutTemplate(id: "voice-f13", title: "音声入力（F13 押しっぱなし・Typeless）",
+                         detail: "F13 を押している間 Fn を押し続けて、Typeless で音声入力します（アプリは編集画面で変えられます）",
+                         make: { [ShortcutBinding(combo: KeyCombo(keyCode: 0x69), action: .voiceInput(VoiceApp.typeless.defaultConfig))] }),
+        ShortcutTemplate(id: "cycle-browsers", title: "アプリ巡回（F14 で Safari・メモ・ターミナル）",
+                         detail: "F14 を押すたびに Safari → メモ → ターミナル を順番に前面へ（上部中央にアイコンの HUD）",
+                         make: { [ShortcutBinding(combo: KeyCombo(keyCode: 0x6B), action: .cycleApps(CycleAppsConfig(apps: [
+                             CycleApp(bundleID: "com.apple.Safari", name: "Safari"),
+                             CycleApp(bundleID: "com.apple.Notes", name: "Notes"),
+                             CycleApp(bundleID: "com.apple.Terminal", name: "Terminal"),
+                         ])))] }),
     ]
 
     /// テンプレートを既存の割り当ての後ろに足す。同じキーの割り当てが既にあるものは足さない。足した件数を返す。
@@ -473,6 +584,46 @@ public extension KeyCombo {
     static let doubleControlKey = KeyCombo(keyCode: KeyCode.control)
 }
 
+// MARK: - アプリのバンドルの実体の確認（v0.4 第3回レビュー 中4）
+
+/// `.app` という名前のフォルダが、アプリのバンドルの実体かを確かめる。`Contents/Info.plist` があるだけでは認めない
+/// （Info.plist がフォルダ・空のファイル・壊れた property list・実行ファイルの指定が無いものは、アプリとして扱わない）。
+///
+/// 1. リンクをたどった先がフォルダ
+/// 2. `Contents/Info.plist` が通常のファイル（リンク・フォルダは不可）で、大きさが上限以内
+/// 3. その内容が property list の辞書で、`CFBundleExecutable` がファイル名（空でなく、`/` を含まない）
+/// 4. `Contents/MacOS/<CFBundleExecutable>` がファイルとしてある
+public enum AppBundleCheck {
+    /// Info.plist として読む大きさの上限（これより大きいものは読まずにアプリとして扱わない）
+    public static let maxInfoPlistBytes = 4 * 1024 * 1024
+
+    /// Info.plist の内容から、実行ファイルの名前を取り出す（アプリの Info.plist として読めないときは nil）。
+    public static func executableName(infoPlist data: Data) -> String? {
+        guard let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let info = obj as? [String: Any],
+              let name = info["CFBundleExecutable"] as? String
+        else { return nil }
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return nil }
+        return name
+    }
+
+    public static func isApplicationBundle(at url: URL) -> Bool {
+        let fm = FileManager.default
+        let root = url.resolvingSymlinksInPath()
+        func type(_ u: URL) -> FileAttributeType? { (try? fm.attributesOfItem(atPath: u.path))?[.type] as? FileAttributeType }
+        guard type(root) == .typeDirectory else { return false }
+        // attributesOfItem は最後のリンクをたどらない（Info.plist がリンク・フォルダなら通常のファイルではない）
+        let plist = root.appendingPathComponent("Contents/Info.plist")
+        guard let attrs = try? fm.attributesOfItem(atPath: plist.path), attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.intValue, size > 0, size <= maxInfoPlistBytes,
+              let data = try? Data(contentsOf: plist), let exe = executableName(infoPlist: data)
+        else { return false }
+        var isDir: ObjCBool = false
+        return fm.fileExists(atPath: root.appendingPathComponent("Contents/MacOS").appendingPathComponent(exe).path, isDirectory: &isDir)
+            && !isDir.boolValue
+    }
+}
+
 // MARK: - 起動するアプリの解決
 
 /// 「アプリを起動 / 前面に」の対象を、指定どおりのアプリに解決する。
@@ -486,13 +637,26 @@ public struct AppResolver {
     public var bundleIDAt: (URL) -> String?
     public var exists: (URL) -> Bool
     public var searchDirectories: [URL]
+    /// アプリのバンドルの実体か（AppBundleCheck.isApplicationBundle。中身のない .app・Info.plist がアプリのものでない .app を使わない）
+    public var isBundle: (URL) -> Bool
 
     public init(lookupBundleID: @escaping (String) -> URL?, bundleIDAt: @escaping (URL) -> String?,
-                exists: @escaping (URL) -> Bool, searchDirectories: [URL]) {
+                exists: @escaping (URL) -> Bool, searchDirectories: [URL], isBundle: @escaping (URL) -> Bool = { _ in true }) {
         self.lookupBundleID = lookupBundleID
         self.bundleIDAt = bundleIDAt
         self.exists = exists
         self.searchDirectories = searchDirectories
+        self.isBundle = isBundle
+    }
+
+    /// 使ってよい候補か: 拡張子が .app（リンク先も）で、バンドルの実体であること（v0.4 第2回レビュー 中6。名前で探した候補にも掛ける）。
+    /// 実体かどうかは Info.plist の中身まで確かめる（v0.4 第3回レビュー 中4。AppBundleCheck）
+    func usable(_ u: URL) -> Bool { Self.isAppBundle(u) && exists(u) && isBundle(u) }
+
+    /// アプリのバンドル（拡張子 .app）か。設定ファイルから読んだ場所が、アプリ以外（.bundle など）を指していても使わない
+    /// （v0.4 レビュー 中6）。リンクをたどった先も .app であること。
+    public static func isAppBundle(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "app" && url.resolvingSymlinksInPath().pathExtension.lowercased() == "app"
     }
 
     public func resolve(bundleID: String, name: String, path: String) -> URL? {
@@ -506,18 +670,19 @@ public struct AppResolver {
         }
         if !id.isEmpty {
             // 選んだ場所が今もあり ID も一致するなら、それを最優先（同じ ID の別コピーより優先）
-            if !path.isEmpty, let picked = candidates.first, exists(picked), bundleIDAt(picked) == id { return picked }
+            if !path.isEmpty, let picked = candidates.first, usable(picked), bundleIDAt(picked) == id { return picked }
             // Launch Services の候補も、ID を読めて一致するときだけ使う
-            if let u = lookupBundleID(id), bundleIDAt(u) == id { return u }
-            return candidates.first { exists($0) && bundleIDAt($0) == id }
+            if let u = lookupBundleID(id), usable(u), bundleIDAt(u) == id { return u }
+            return candidates.first { usable($0) && bundleIDAt($0) == id }
         }
-        return candidates.first { exists($0) }
+        return candidates.first { usable($0) }
     }
 
     /// 選んだ場所を使うか（起動中のアプリを探すときも、この場所のものを優先する）。
     public func prefersPickedPath(bundleID: String, path: String) -> Bool {
         guard !path.isEmpty else { return false }
         let u = URL(fileURLWithPath: path)
+        guard usable(u) else { return false }
         let id = bundleID.trimmingCharacters(in: .whitespaces)
         return exists(u) && (id.isEmpty || bundleIDAt(u) == id)
     }

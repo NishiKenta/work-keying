@@ -19,8 +19,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// 保存する件数の範囲（設定画面のステッパーと同じ）
     public static let historyLimitRange = 50...2000
     /// 設定ファイルの形式。v0.1 のファイルには無く、1 として扱う。v0.2 で 2（自由ショートカット）、
-    /// v0.3 で 3（オンボーディングの完了・HUD の表示）。
-    public static let currentVersion = 3
+    /// v0.3 で 3（オンボーディングの完了・HUD の表示）、v0.4 で 4（押し方・アプリの範囲・アプリの巡回・
+    /// カーソル速度・音声入力アプリの種類）。
+    public static let currentVersion = 4
 
     public var version: Int
 
@@ -39,6 +40,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// コピー・ショートカットの発動時に、画面下部へ小さな HUD を出す（v0.3 で追加。既定 ON）。
     /// エラーの通知はこの設定に関係なく出す。
     public var showsHUD: Bool
+    /// 押している間だけカーソルの速さを変えるルール（v0.4 で追加。既定はどれも OFF）
+    public var cursorSpeedRules: [CursorSpeedRule]
 
     public init(
         bindings: [ShortcutBinding] = ShortcutBinding.defaultPreset(),
@@ -58,6 +61,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.urlSchemeApprovals = []
         self.onboardingCompleted = false
         self.showsHUD = true
+        self.cursorSpeedRules = CursorSpeedRule.defaults()
     }
 
     /// 古いバージョンの設定ファイルに無い項目は既定値で補う。
@@ -77,31 +81,32 @@ public struct AppSettings: Codable, Equatable, Sendable {
         urlSchemeApprovals = try c.decodeIfPresent([URLSchemeApproval].self, forKey: .urlSchemeApprovals) ?? []
         onboardingCompleted = try c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? true
         showsHUD = try c.decodeIfPresent(Bool.self, forKey: .showsHUD) ?? d.showsHUD
+        cursorSpeedRules = try c.decodeIfPresent([CursorSpeedRule].self, forKey: .cursorSpeedRules) ?? d.cursorSpeedRules
     }
 }
 
 // MARK: - オンボーディングのテンプレート
 
-/// 初回のオンボーディング（ステップ2）で選ぶ割り当てのテンプレート。
+/// 初回のオンボーディング（ステップ2）の始め方。v0.4 から「自分で組む」を主にし、サンプルは補助にする。
 public enum OnboardingTemplate: String, CaseIterable, Identifiable, Sendable {
-    /// ⌥Space でパネルを開く（初期設定のまま）
+    /// ⌥Space でパネルを開くだけ（初期設定のまま）。ほかは設定画面の「＋ ルールを追加」で自分で組む
     case standard
-    /// 外付けテンキー（⇧ + テンキー）と Aqua Voice
+    /// サンプル: 外付けテンキー（⇧ + テンキー）と音声入力
     case numpadAquaVoice
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .standard: return "標準"
-        case .numpadAquaVoice: return "外付けテンキー＋Aqua Voice"
+        case .standard: return "ゼロから自分で組む（おすすめ）"
+        case .numpadAquaVoice: return "サンプルから始める: 外付けテンキー＋音声入力"
         }
     }
 
     public var detail: String {
         switch self {
-        case .standard: return "⌥Space でクリップボード履歴パネルを開きます。ほかの割り当ては後からいつでも追加できます。"
-        case .numpadAquaVoice: return "⇧Num0 = パネル、⇧Num1 = Aqua Voice（Fn 押しっぱなし）、⇧Num2 = Chrome、⇧Num3 = 範囲スクショ、⇧Num+ = ⌘⇧4 を送る"
+        case .standard: return "⌥Space のパネルだけで始めます。キーと操作（アプリ巡回・音声入力・キー送出など）は、設定 › ショートカット の「＋ ルールを追加」で自由に組めます。"
+        case .numpadAquaVoice: return "見本として ⇧Num0 = パネル、⇧Num1 = 音声入力（Fn 押しっぱなし）、⇧Num2 = Chrome、⇧Num3 = 範囲スクショ、⇧Num+ = ⌘⇧4 を入れます。あとで自由に変更・削除できます。"
         }
     }
 

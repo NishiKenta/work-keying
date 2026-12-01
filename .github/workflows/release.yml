@@ -1,7 +1,7 @@
 name: Release
 
-# v0.2.0 のようなタグを push すると、DMG を作って GitHub Releases に添付する。
-# 配布するのは Apple Silicon（arm64）用だけ（macos-15 は arm64 のランナー。build-dmg.sh が DMG の中身も arm64 だけと確かめる）。
+# v0.3.0 のようなタグを push すると、DMG を作って GitHub Releases に添付する。
+# 配布するのは Apple Silicon（arm64）用だけ（macos-26 は arm64 のランナー。Liquid Glass を有効にするため macOS 26 SDK でビルドする。build-dmg.sh が DMG の中身も arm64 だけと確かめる）。
 # ビルドとテストは読み取り権限だけのジョブで行い、書き込み権限は検証済みの成果物を公開するジョブだけに付ける。
 on:
   push:
@@ -11,7 +11,7 @@ permissions: {}
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     permissions:
       contents: read

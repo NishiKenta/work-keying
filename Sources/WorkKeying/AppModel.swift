@@ -11,7 +11,16 @@ final class AppModel: ObservableObject {
     /// 旧版のカスタム保存先（WORK_KEYING_DATA_DIR）に残っているデータ。v0.1 では読み込まない。
     let legacyDataLocations: [URL]
     @Published private(set) var history: ClipboardHistory
-    @Published var snippets: [Snippet] { didSet { saveSnippets() } }
+    @Published var snippets: [Snippet] {
+        didSet {
+            // 取り込みで確定済みの値を反映するときは、保存し直さず、キーの登録も設定の反映と一緒に一度だけ行う
+            guard !applyingCommittedImport else { return }
+            saveSnippets()
+            if oldValue.map(\.id) != snippets.map(\.id) { onSnippetsChanged?() }
+        }
+    }
+    /// スニペットが増減した（削除済みのスニペットを指すルールの登録を外すため）
+    var onSnippetsChanged: (() -> Void)?
     @Published var settings: AppSettings {
         didSet {
             // 処理中の画像の結果が、変更後の設定で無効になる場合は捨てる
@@ -23,10 +32,14 @@ final class AppModel: ObservableObject {
                 let dropped = h.setLimit(settings.historyLimit)
                 commit(h, removed: dropped)
             }
-            saveSettings()
+            if !applyingCommittedImport { saveSettings() }
             onSettingsChanged?(settings)
         }
     }
+    /// 取り込みで確定済み（ファイルに保存済み）の値を反映している
+    private var applyingCommittedImport = false
+    /// 起動時に、途中で止まった取り込みを戻した・戻せなかった（AppDelegate が起動後に知らせる）
+    private(set) var importRecovery: ImportRecovery = .none
 
     var onSettingsChanged: ((AppSettings) -> Void)?
     /// 処理中の画像の取り込み結果を捨てる合図
@@ -38,7 +51,11 @@ final class AppModel: ObservableObject {
     let isDemo: Bool
 
     /// 読み込めなかった保存ファイル（ファイル名）。この起動中は上書きしない（設定画面で退避して再開できる）。
+    /// 未解決の取り込み（取り込み中の記録 import-in-progress.json）もここに入れる。
     @Published private(set) var unreadableFiles: [String] = []
+    /// 未解決の取り込みがある（取り込み中の記録が保存先に残っている）。次の起動の復旧が取り込み前の複製に戻すので、
+    /// 記録が片付く（再起動して復旧する・設定画面で退避する）まで、設定・スニペットを保存せず、取り込みもしない。
+    var importUnresolved: Bool { unreadableFiles.contains(DataStore.importJournalName) }
     /// 直近の保存に失敗したファイル（ファイル名）。設定画面に表示し、もう一度保存できる。
     @Published private(set) var saveFailedFiles: Set<String> = []
     /// 履歴から外したが、まだ消せていない画像の数（保存の失敗・画像のロックなど）。保存のたびに再試行する。
@@ -56,6 +73,8 @@ final class AppModel: ObservableObject {
         // 固定の場所を用意し、所有を確認する（所有できなければ保存せずメモリ上だけで動く）
         let store = DataStore(paths: paths)
         self.store = store
+        // 設定を読む前に、途中で止まった取り込みがあれば取り込み前の設定に戻す（新旧の設定を混在させない）
+        importRecovery = store.recoverInterruptedImport()
         legacyDataLocations = LegacyDataLocation.detect(environment: environment, current: paths)
         // 「まだ無い」と「あるのに読めない」を区別する。読めないファイルは上書きしない
         let historyLoad = store.loadHistory()
@@ -85,6 +104,8 @@ final class AppModel: ObservableObject {
                 unreadable.append(DataPaths.historyName)
             }
         }
+        // 復旧を完了できなかった取り込みの記録が残っている間は、設定・スニペットを保存しない
+        if store.hasUnresolvedImport { unreadable.append(DataStore.importJournalName) }
         // 切り詰めた項目の画像は、複製した history.json.backup-* が参照するので消えない（消す直前に履歴ファイルを確かめる）
         unreadableFiles = unreadable
         startupBackups = backups
@@ -145,20 +166,25 @@ final class AppModel: ObservableObject {
     /// 読めないファイルを退避して、この起動中の内容で保存を再開する（元のファイルは別名で残す）。
     /// 表示は実際の書き込みの結果で更新する（書けなければ「保存できませんでした」に残る）。
     /// 履歴の保存と画像の照合は保存キューで行い、結果は onResult で届く（メインスレッドでは待たない）。
+    ///
+    /// 未解決の取り込みの記録（import-in-progress.json）を退避したときは、いまの設定・スニペットをそのまま保存して再開する
+    /// （次の起動で取り込み前には戻さない。取り込み前の複製は残る）。
     func preserveUnreadableAndResume() {
         var remaining: [String] = []
+        var preserved: Set<String> = []
         for name in unreadableFiles {
-            guard store.preserveUnreadable(name) != nil else { remaining.append(name); continue }
-            switch name {
-            case DataPaths.settingsName: settingsWritable = true; saveSettings()
-            case DataPaths.snippetsName: snippetsWritable = true; saveSnippets()
-            case DataPaths.historyName:
-                historyWritable = true
-                historyPersister.schedule(history)
-            default: break
-            }
+            if store.preserveUnreadable(name) != nil { preserved.insert(name) } else { remaining.append(name) }
         }
-        unreadableFiles = remaining
+        unreadableFiles = remaining // ここで importUnresolved も決まる（記録を退避できていれば false）
+        if preserved.contains(DataPaths.settingsName) { settingsWritable = true }
+        if preserved.contains(DataPaths.snippetsName) { snippetsWritable = true }
+        let resumedImport = preserved.contains(DataStore.importJournalName)
+        if resumedImport || preserved.contains(DataPaths.settingsName) { saveSettings() }
+        if resumedImport || preserved.contains(DataPaths.snippetsName) { saveSnippets() }
+        if preserved.contains(DataPaths.historyName) {
+            historyWritable = true
+            historyPersister.schedule(history)
+        }
     }
 
     /// 保存に失敗したファイルをもう一度保存する。履歴の保存と画像の照合・削除は保存キューで行い、
@@ -229,10 +255,74 @@ final class AppModel: ObservableObject {
 
     // MARK: 設定・スニペット
 
-    private func saveSettings() { if settingsWritable { record(DataPaths.settingsName, store.saveSettings(settings)) } }
-    private func saveSnippets() { if snippetsWritable { record(DataPaths.snippetsName, store.saveSnippets(snippets)) } }
+    // 未解決の取り込みがある間は保存しない（DataStore の保存の窓口も同じ条件で書かない）
+    private func saveSettings() { if settingsWritable, !importUnresolved { record(DataPaths.settingsName, store.saveSettings(settings)) } }
+    private func saveSnippets() { if snippetsWritable, !importUnresolved { record(DataPaths.snippetsName, store.saveSnippets(snippets)) } }
 
     func resetShortcutsToPreset() {
         settings.bindings = ShortcutBinding.defaultPreset()
     }
+
+    // MARK: 設定のエクスポート / インポート
+
+    var appVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev" }
+
+    /// ルールとスニペットを JSON にする（アプリの場所・URL スキームの許可は書かない）。
+    func exportSettingsData() throws -> Data {
+        try SettingsTransfer.export(settings: settings, snippets: snippets, appVersion: appVersion)
+    }
+
+    /// 取り込めない理由（読めない設定・スニペットを退避する前など）。取り込めるなら nil。
+    var importBlockedReason: String? {
+        if importUnresolved { return SettingsTransfer.ImportError.unresolvedImport.message }
+        if !unreadableFiles.isEmpty { return "読み込めなかった保存ファイルがあるため、取り込めません（設定 › 一般 で退避してから）" }
+        if !settingsWritable || !snippetsWritable { return "設定を保存できない状態のため、取り込めません" }
+        return nil
+    }
+
+    /// 検証済みの取り込みを反映する。反映の前に今の settings.json と snippets.json を複製し、
+    /// 複製できなければ何も変えない。成功したら作った複製の名前を返す。
+    /// 成功を返すのは、2つのファイルを保存し、取り込み中の記録も片付けられたときだけ（メモリ上の値もそのときだけ切り替える）。
+    func applyImport(_ plan: SettingsTransfer.ImportPlan) -> Result<[String], ImportFailure> {
+        if let reason = importBlockedReason { return .failure(ImportFailure(message: reason)) }
+        guard store.isAvailable else {
+            // 保存先を使えない（メモリ上だけで動いている）ときは、メモリ上の値だけを変える
+            var s = settings
+            var sn = snippets
+            SettingsTransfer.apply(plan, to: &s, snippets: &sn)
+            snippets = sn
+            settings = s
+            return .success([])
+        }
+        // 2つのファイルを先に確定し（取り込み中の記録・失敗時の巻き戻しつき）、確定できてから一度に切り替える
+        switch store.commitImport(plan, settings: settings, snippets: snippets) {
+        case .failure(let e):
+            // 取り込み中の記録が残った（確定・巻き戻しを完了できなかった）なら、片付くまで保存と取り込みを止める
+            if store.hasUnresolvedImport, !importUnresolved { unreadableFiles.append(DataStore.importJournalName) }
+            return .failure(ImportFailure(message: e.message))
+        case .success(let r):
+            applyingCommittedImport = true
+            snippets = r.snippets
+            settings = r.settings // ここでキーを一度だけ登録し直す（新しいスニペットの一覧で）
+            applyingCommittedImport = false
+            return .success(r.backups)
+        }
+    }
+
+    struct ImportFailure: Error { let message: String }
+
+    // MARK: オンボーディング
+
+    /// オンボーディングを終える（スキップを含む）。template を選んだときは、その割り当てを足す。足した件数を返す。
+    @discardableResult
+    func completeOnboarding(template: OnboardingTemplate?) -> Int {
+        var s = settings
+        let added = template?.apply(to: &s.bindings) ?? 0
+        s.onboardingCompleted = true
+        settings = s
+        return added
+    }
+
+    /// 起動時にオンボーディングを出すか（初回だけ。読めない設定があるときは出さない）。
+    var needsOnboarding: Bool { !settings.onboardingCompleted && unreadableFiles.isEmpty }
 }

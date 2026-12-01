@@ -7,6 +7,7 @@ import WorkKeyingCore
 
 struct ShortcutsPane: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var router: SettingsRouter
     @StateObject private var _showReset = Box<Bool>(false)
     private var showReset: Bool { get { _showReset.value } nonmutating set { _showReset.value = newValue } }
     /// 編集中の割り当て（シートで編集し、「保存」で反映する）
@@ -14,17 +15,68 @@ struct ShortcutsPane: View {
     @StateObject private var _notice = Box<String?>(nil)
     private var notice: String? { get { _notice.value } nonmutating set { _notice.value = newValue } }
 
-    init(model: AppModel, editIndex: Int? = nil) {
+    init(model: AppModel, router: SettingsRouter) {
         self.model = model
-        let b = editIndex.flatMap { model.settings.bindings.indices.contains($0) ? model.settings.bindings[$0] : nil }
-        _editing = StateObject(wrappedValue: Box(b))
+        self.router = router
+        // スニペットの「ショートカットを割り当て」・--edit-binding から来たときは、その編集シートを開く
+        _editing = StateObject(wrappedValue: Box(router.pendingEdit))
     }
 
     @ObservedObject private var hotKeys = HotKeyCenter.shared
 
     var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Picker("表示", selection: $router.shortcutsView) {
+                    ForEach(ShortcutsViewMode.allCases) { m in Label(m.label, systemImage: m.symbol).tag(m) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                Spacer()
+                Text("\(model.settings.bindings.count) 件のルール").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 10)
+            Group {
+                switch router.shortcutsView {
+                case .list: listForm
+                case .keymap:
+                    ScrollView {
+                        NumpadMapView(model: model, hotKeys: hotKeys) { b in editing.value = b }
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 16)
+                    }
+                }
+            }
+        }
+        .onAppear { router.pendingEdit = nil }
+        .confirmationDialog("ショートカットを初期設定（⌥Space でパネルを開く）に戻しますか？", isPresented: $_showReset.value) {
+            Button("初期設定に戻す", role: .destructive) { model.resetShortcutsToPreset() }
+        } message: {
+            Text("今の割り当てはすべて置き換わります。")
+        }
+        .sheet(item: $editing.value) { b in
+            BindingEditor(original: b, model: model,
+                          onSave: { new, approvals in
+                              // ルールと URL の許可を1回でまとめて反映する（キャンセルしたときは何も変えない）
+                              var s = model.settings
+                              if let i = s.bindings.firstIndex(where: { $0.id == new.id }) { s.bindings[i] = new } else { s.bindings.append(new) }
+                              s.urlSchemeApprovals = approvals
+                              model.settings = s
+                              editing.value = nil
+                          },
+                          onCancel: { editing.value = nil },
+                          onDelete: {
+                              model.settings.bindings.removeAll { $0.id == b.id }
+                              editing.value = nil
+                          })
+        }
+    }
+
+    private var listForm: some View {
         let settings = model.settings
-        Form {
+        return Form {
             if hotKeys.handlerFailed {
                 Section {
                     Label("macOS からショートカットを受け取る準備に失敗しました。Work Keying を再起動してください。", systemImage: "xmark.octagon.fill")
@@ -38,7 +90,7 @@ struct ShortcutsPane: View {
                 }
                 ForEach($model.settings.bindings) { $b in
                     BindingRow(binding: $b, snippets: model.snippets,
-                               issues: ShortcutValidator.issues(for: b, in: settings)
+                               issues: ShortcutValidator.issues(for: b, in: settings, snippetIDs: Set(model.snippets.map(\.id)))
                                    + (hotKeys.failedIDs.contains(b.id)
                                       ? [ShortcutIssue(.error, "macOS がこのキーの登録を拒否しました（ほかのアプリやシステムが使用中の可能性）")] : []),
                                onEdit: { editing.value = b },
@@ -79,7 +131,7 @@ struct ShortcutsPane: View {
                 }
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("外付けテンキーは「Num1」のように通常の数字キー（1）と区別して記録します（例: ⇧Num1）。")
+                    Text("外付けテンキーは「Num 1」のように通常の数字キー（1）と区別して記録します（例: ⇧ Num 1）。上の「テンキー配列」で、割り当てをテンキーの形で確認・編集できます。")
                     Text("テンプレート: \(ShortcutTemplate.all.map(\.title).joined(separator: " / "))。同じキーが既にあるものは追加しません。")
                 }
                 .footnote()
@@ -87,35 +139,18 @@ struct ShortcutsPane: View {
             }
         }
         .formStyle(.grouped)
-        .confirmationDialog("ショートカットを初期設定（⌥Space でパネルを開く）に戻しますか？", isPresented: $_showReset.value) {
-            Button("初期設定に戻す", role: .destructive) { model.resetShortcutsToPreset() }
-        } message: {
-            Text("今の割り当てはすべて置き換わります。")
-        }
-        .sheet(item: $editing.value) { b in
-            BindingEditor(original: b, model: model,
-                          onSave: { new, approvals in
-                              // ルールと URL の許可を1回でまとめて反映する（キャンセルしたときは何も変えない）
-                              var s = model.settings
-                              if let i = s.bindings.firstIndex(where: { $0.id == new.id }) { s.bindings[i] = new } else { s.bindings.append(new) }
-                              s.urlSchemeApprovals = approvals
-                              model.settings = s
-                              editing.value = nil
-                          },
-                          onCancel: { editing.value = nil },
-                          onDelete: {
-                              model.settings.bindings.removeAll { $0.id == b.id }
-                              editing.value = nil
-                          })
-        }
+    }
+
+    /// 空いている F13〜F20（無ければ F13）。新しいルールの仮のトリガー。
+    static func spareCombo(_ bindings: [ShortcutBinding]) -> KeyCombo {
+        let used = Set(bindings.map(\.combo))
+        let spare: [UInt32] = [0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A]
+        return spare.map { KeyCombo(keyCode: $0) }.first { !used.contains($0) } ?? KeyCombo(keyCode: 0x69)
     }
 
     /// 空いている F13〜F20 を仮のトリガーにして、新しいルールを編集画面で開く（保存するまで一覧には入らない）。
     private func addRule(_ kind: ShortcutAction.Kind) {
-        let used = Set(model.settings.bindings.map(\.combo))
-        let spare: [UInt32] = [0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A]
-        let key = spare.map { KeyCombo(keyCode: $0) }.first { !used.contains($0) } ?? KeyCombo(keyCode: 0x69)
-        editing.value = ShortcutBinding(combo: key, action: kind.defaultAction(snippets: model.snippets))
+        editing.value = ShortcutBinding(combo: Self.spareCombo(model.settings.bindings), action: kind.defaultAction(snippets: model.snippets))
     }
 
     private func applyTemplate(_ t: ShortcutTemplate) {
@@ -242,7 +277,7 @@ struct BindingEditor: View {
         var s = model.settings
         if let i = s.bindings.firstIndex(where: { $0.id == draft.value.id }) { s.bindings[i] = draft.value } else { s.bindings.append(draft.value) }
         s.urlSchemeApprovals = approvals.value
-        return ShortcutValidator.issues(for: draft.value, in: s)
+        return ShortcutValidator.issues(for: draft.value, in: s, snippetIDs: Set(model.snippets.map(\.id)))
     }
 
     var body: some View {
@@ -654,16 +689,21 @@ struct ShortcutRecorder: View {
                 }
             }
         } label: {
-            Text(recording ? "キーを押してください…" : combo.displayString)
-                .font(.system(size: 12, weight: .medium, design: .rounded))
-                .foregroundStyle(recording ? Color.accentColor : .primary)
+            Group {
+                if recording {
+                    Text("キーを押してください…")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(Color.accentColor)
+                } else {
+                    KeyCaps(combo: combo, size: 11)
+                }
+            }
                 .frame(minWidth: 96)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(.background.opacity(0.9))
-                        .shadow(color: .black.opacity(0.08), radius: 0.5, y: 0.5)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(recording ? AnyShapeStyle(.background.opacity(0.9)) : AnyShapeStyle(Color.primary.opacity(0.04)))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)

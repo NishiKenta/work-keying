@@ -83,6 +83,13 @@ public final class OwnedDirectory: @unchecked Sendable {
 
     /// 末端がリンクでない、自分が所有するディレクトリとして開く。無ければ 0700 で作る。権限を 0700 にできなければ使わない。
     public static func open(path: String) -> OwnedDirectory? {
+        open(path: path, enforcingMode: true)
+    }
+
+    /// enforcingMode が false のときは、種類と所有者だけを確かめ、権限は変えない（ロックを取る前に開く用。
+    /// ロックを取れたら `enforceMode()` で 0700 にする。ロックを取れない側が保存先の権限を書き換えないため）。
+    /// 無いときに作るディレクトリは、最初から 0700。
+    public static func open(path: String, enforcingMode: Bool) -> OwnedDirectory? {
         var fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         if fd < 0, errno == ENOENT {
             let parent = (path as NSString).deletingLastPathComponent
@@ -90,7 +97,24 @@ public final class OwnedDirectory: @unchecked Sendable {
             guard mkdir(path, SecureFile.directoryMode) == 0 || errno == EEXIST else { return nil }
             fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         }
-        return verified(fd)
+        return enforcingMode ? verified(fd) : owned(fd)
+    }
+
+    /// 権限を 0700 にする（ロックを取った後に呼ぶ）。できなければ false（このディレクトリは使わない）。
+    public func enforceMode() -> Bool {
+        var st = stat()
+        return fchmod(fd, SecureFile.directoryMode) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 0o777) == SecureFile.directoryMode
+    }
+
+    /// 自分が所有する実ディレクトリか（権限は変えない）。
+    private static func owned(_ fd: Int32) -> OwnedDirectory? {
+        guard fd >= 0 else { return nil }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
+            close(fd)
+            return nil
+        }
+        return OwnedDirectory(fd: fd)
     }
 
     /// このディレクトリの中の子ディレクトリとして開く（無ければ作る）。
@@ -299,11 +323,13 @@ public final class DataStore: Sendable {
     public init(paths: DataPaths, jsonLimit: Int = DataStore.maxJSONBytes) {
         self.paths = paths
         self.jsonLimit = jsonLimit
-        let opened = OwnedDirectory.open(path: paths.root.path)
-        // 何かを読む・書く前にロックを取る。取れなければ、この保存先には一切触れない
+        // 権限を変えずに開き、何かを読む・書く・権限を直す前にロックを取る。取れなければ、この保存先には一切触れない
+        // （権限の補正もしない。v0.2 第5回レビュー 軽微1）
+        let opened = OwnedDirectory.open(path: paths.root.path, enforcingMode: false)
         let lock = opened?.lockExclusive(waitUpTo: Self.lockWait)
         lockedByAnotherInstance = lock == .heldByAnother
-        let root = lock == .acquired ? opened : nil
+        // ロックを取れたら 0700 にする。できなければ使わない（ロックは fd を閉じると外れる）
+        let root = lock == .acquired && opened?.enforceMode() == true ? opened : nil
         rootDir = root
         imagesDir = root?.openChild(DataPaths.imagesName)
         if let root {
@@ -416,11 +442,14 @@ public final class DataStore: Sendable {
         }
     }
 
-    @discardableResult public func saveSettings(_ v: AppSettings) -> Bool { save(v, DataPaths.settingsName) }
-    @discardableResult public func saveSnippets(_ v: [Snippet]) -> Bool { save(v, DataPaths.snippetsName) }
+    /// 設定・スニペットを保存する。未解決の取り込み（取り込み中の記録）が残っている間は書かずに false を返す
+    /// （次の起動の復旧が取り込み前の複製に戻すので、その間の保存は消えてしまうため。v0.3 第3回レビュー 中2）。
+    @discardableResult public func saveSettings(_ v: AppSettings) -> Bool { !hasUnresolvedImport && save(v, DataPaths.settingsName) }
+    @discardableResult public func saveSnippets(_ v: [Snippet]) -> Bool { !hasUnresolvedImport && save(v, DataPaths.snippetsName) }
     @discardableResult public func saveHistory(_ v: ClipboardHistory) -> Bool { save(v, DataPaths.historyName) }
 
-    private func save<V: Encodable>(_ value: V, _ name: String) -> Bool {
+    /// 保存先の直下に JSON を書く。設定・スニペットは、取り込みの確定（commitImport）以外では上の窓口を通す。
+    func save<V: Encodable>(_ value: V, _ name: String) -> Bool {
         guard let rootDir else { return false }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -432,6 +461,15 @@ public final class DataStore: Sendable {
             try rootDir.write(data, name: name)
             return true
         } catch { return false }
+    }
+
+    /// 保存先の直下の、自分が所有する通常のファイルを消す（取り込み中の記録の後始末に使う）。消えた・もう無いなら true。
+    func removeFile(_ name: String) -> Bool {
+        guard let rootDir else { return false }
+        switch rootDir.removeFileResult(name) {
+        case .removed, .missing: return true
+        case .failed: return false
+        }
     }
 
     /// 読めないファイルを `<名前>.unreadable-<日時>` に退避する（上書きしない）。退避できれば元の名前は空く。

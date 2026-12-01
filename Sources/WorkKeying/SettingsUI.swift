@@ -8,25 +8,41 @@ import WorkKeyingCore
 final class SettingsWindowController {
     private var window: NSWindow?
     private let model: AppModel
+    let router = SettingsRouter()
 
     init(model: AppModel) { self.model = model }
 
-    func show(section: SettingsSection = .shortcuts, editIndex: Int? = nil) {
+    func show(section: SettingsSection? = nil, editIndex: Int? = nil) {
         if window == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 820, height: 680),
+                contentRect: NSRect(x: 0, y: 0, width: 900, height: 680),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered, defer: false
             )
             w.title = "Work Keying 設定"
             w.titlebarAppearsTransparent = true
-            w.toolbarStyle = .unified
+            w.titleVisibility = .hidden
             w.isReleasedWhenClosed = false
-            w.minSize = NSSize(width: 680, height: 460)
+            w.minSize = NSSize(width: 760, height: 520)
+            w.isMovableByWindowBackground = true
             w.center()
+            // 背景はウィンドウの後ろを透かす（その上にガラスのサイドバーとカードを置く）
+            let host = NSHostingView(rootView: SettingsView(model: model, router: router))
+            let backdrop = NSVisualEffectView(frame: host.frame)
+            backdrop.material = .underWindowBackground
+            backdrop.blendingMode = .behindWindow
+            backdrop.state = .followsWindowActiveState
+            host.frame = backdrop.bounds
+            host.autoresizingMask = [.width, .height]
+            backdrop.addSubview(host)
+            w.contentView = backdrop
             window = w
         }
-        window?.contentView = NSHostingView(rootView: SettingsView(model: model, initial: section, editIndex: editIndex))
+        if let section { router.section = section }
+        if let editIndex, model.settings.bindings.indices.contains(editIndex) {
+            router.section = .shortcuts
+            router.pendingEdit = model.settings.bindings[editIndex]
+        }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
@@ -34,9 +50,40 @@ final class SettingsWindowController {
     var windowNumber: Int? { window?.windowNumber }
 }
 
-enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, shortcuts, snippets, clipboard, permissions
+/// 設定画面の表示状態（選んでいるセクション・開く編集シート・ショートカットの表示方法・取り込みの確認）。
+@MainActor
+final class SettingsRouter: ObservableObject {
+    @Published var section: SettingsSection = .general
+    /// ショートカットのセクションで開く編集シート（スニペットの「ショートカットを割り当て」・--edit-binding）
+    @Published var pendingEdit: ShortcutBinding?
+    /// ショートカットの表示方法（リスト / テンキー配列）
+    @Published var shortcutsView: ShortcutsViewMode = .list
+    /// 取り込みの確認待ちの内容
+    @Published var pendingImport: PendingImport?
+}
+
+enum ShortcutsViewMode: String, CaseIterable, Identifiable {
+    case list, keymap
     var id: String { rawValue }
+    var label: String { self == .list ? "リスト" : "テンキー配列" }
+    var symbol: String { self == .list ? "list.bullet" : "square.grid.3x3" }
+}
+
+/// Arc のサイドバーと同じ並び（一般 / クリップボード / スニペット / ショートカット / 権限）。
+enum SettingsSection: String, CaseIterable, Identifiable {
+    case general, clipboard, snippets, shortcuts, permissions
+    var id: String { rawValue }
+
+    /// サイドバーの短いラベル
+    var label: String {
+        switch self {
+        case .general: return "一般"
+        case .clipboard: return "クリップボード"
+        case .snippets: return "スニペット"
+        case .shortcuts: return "ショートカット"
+        case .permissions: return "権限"
+        }
+    }
 
     var title: String {
         switch self {
@@ -45,6 +92,16 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .snippets: return "スニペット"
         case .clipboard: return "クリップボード履歴"
         case .permissions: return "プライバシーと権限"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .general: return "入力・HUD・設定の共有・保存先"
+        case .shortcuts: return "テンキーや Aqua Voice を含む、自由なグローバルショートカット"
+        case .snippets: return "変数つきの定型文。パネルやショートカットからすぐコピー"
+        case .clipboard: return "保存する件数・画像・保存しないアプリ"
+        case .permissions: return "キーの送出に使うアクセシビリティ"
         }
     }
 
@@ -71,43 +128,248 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
-    @StateObject private var sel: Box<SettingsSection?>
-    private var selection: SettingsSection? { sel.value }
-    private let editIndex: Int?
-
-    init(model: AppModel, initial: SettingsSection, editIndex: Int? = nil) {
-        self.model = model
-        self.editIndex = editIndex
-        _sel = StateObject(wrappedValue: Box(initial))
-    }
+    @ObservedObject var router: SettingsRouter
 
     var body: some View {
-        NavigationSplitView {
-            List(SettingsSection.allCases, selection: $sel.value) { s in
-                Label {
-                    Text(s.title)
-                } icon: {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(s.tint.gradient)
-                        .frame(width: 22, height: 22)
-                        .overlay(Image(systemName: s.symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white))
+        HStack(spacing: 0) {
+            SettingsSidebar(model: model, router: router)
+                .frame(width: 184)
+                .padding(.leading, 10)
+                .padding(.vertical, 10)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(router.section.title).font(.system(size: 22, weight: .bold))
+                    Text(router.section.subtitle).font(.system(size: 12)).foregroundStyle(.secondary)
                 }
-                .tag(s)
-                .padding(.vertical, 2)
-            }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 220)
-        } detail: {
-            Group {
-                switch selection ?? .shortcuts {
-                case .general: GeneralPane(model: model)
-                case .shortcuts: ShortcutsPane(model: model, editIndex: editIndex)
-                case .snippets: SnippetsPane(model: model)
-                case .clipboard: ClipboardPane(model: model)
-                case .permissions: PermissionsPane(model: model)
+                .padding(.horizontal, 28)
+                .padding(.top, 34)
+                .padding(.bottom, 4)
+                Group {
+                    switch router.section {
+                    case .general: GeneralPane(model: model, router: router)
+                    case .shortcuts: ShortcutsPane(model: model, router: router)
+                    case .snippets: SnippetsPane(model: model, router: router)
+                    case .clipboard: ClipboardPane(model: model)
+                    case .permissions: PermissionsPane(model: model)
+                    }
                 }
+                .scrollContentBackground(.hidden)
+                .id(router.section)
+                .transition(.opacity)
             }
-            .navigationTitle((selection ?? .shortcuts).title)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .sheet(item: $router.pendingImport) { pending in
+            ImportReviewSheet(model: model, pending: pending) { router.pendingImport = nil }
+        }
+    }
+}
+
+/// 左のコンパクトなガラスのサイドバー（アイコン＋短いラベル）。下部に設定の書き出し・読み込み。
+struct SettingsSidebar: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var router: SettingsRouter
+    @Namespace private var ns
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "command.square.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Color.accentColor.gradient)
+                Text("Work Keying").font(.system(size: 13, weight: .semibold))
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 34) // 信号ボタンの下
+            .padding(.bottom, 14)
+            GlassContainer(spacing: 4) {
+                VStack(spacing: 3) {
+                    ForEach(SettingsSection.allCases) { s in item(s) }
+                }
+            }
+            .padding(.horizontal, 6)
+            Spacer(minLength: 12)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("設定の共有").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
+                    .padding(.horizontal, 10).padding(.bottom, 2)
+                SidebarButton(symbol: "square.and.arrow.up", label: "書き出す…") { SettingsTransferUI.export(model: model) }
+                SidebarButton(symbol: "square.and.arrow.down", label: "読み込む…") { SettingsTransferUI.chooseImport(router: router) }
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 12)
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .glassSurface(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func item(_ s: SettingsSection) -> some View {
+        let selected = router.section == s
+        return Button {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { router.section = s }
+        } label: {
+            HStack(spacing: 9) {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(s.tint.gradient)
+                    .frame(width: 22, height: 22)
+                    .overlay(Image(systemName: s.symbol).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.white))
+                Text(s.label).font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .selectionGlass(selected, in: RoundedRectangle(cornerRadius: 10, style: .continuous), id: "sidebar-selection", ns: ns,
+                            idle: .clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.78))
+    }
+}
+
+struct SidebarButton: View {
+    let symbol: String
+    let label: String
+    let action: () -> Void
+    @StateObject private var _hover = Box<Bool>(false)
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).font(.system(size: 11, weight: .medium)).frame(width: 18)
+                Text(label).font(.system(size: 12))
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(_hover.value ? 0.07 : 0)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .onHover { _hover.value = $0 }
+    }
+}
+
+// MARK: 設定の書き出し・読み込み
+
+struct PendingImport: Identifiable {
+    let id = UUID()
+    let fileName: String
+    let export: SettingsExport
+}
+
+@MainActor
+enum SettingsTransferUI {
+    /// 最後に選んだファイルの読み込みだけを確認画面に出す（先に選んだファイルの遅い読み込み結果で入れ替えない。
+    /// v0.3 第2回レビュー 軽微1）
+    private static var importToken = OperationToken()
+
+    static func export(model: AppModel) {
+        let data: Data
+        do { data = try model.exportSettingsData() } catch let e as SettingsTransfer.ImportError {
+            // 読み込みと同じ検証に通らない（長すぎる項目など）。どの項目かを示す
+            Toast.show("書き出せません: \(e.message)", symbol: "exclamationmark.triangle.fill")
+            return
+        } catch {
+            Toast.show("設定を書き出せませんでした", symbol: "exclamationmark.triangle.fill")
+            return
+        }
+        let p = NSSavePanel()
+        p.allowedContentTypes = [.json]
+        p.nameFieldStringValue = SettingsTransfer.suggestedFileName()
+        p.message = "ショートカットのルールとスニペットの本文を、暗号化していない JSON で書き出します（自分だけが読める権限で保存。アプリの場所・URL スキームの許可は含みません）"
+        guard p.runModal() == .OK, let url = p.url else { return }
+        do {
+            try SettingsTransfer.writeExport(data, to: url) // 0600（スニペット本文を含む平文のため）
+            HUD.success("設定を書き出しました", symbol: "square.and.arrow.up.fill")
+        } catch {
+            Toast.show("ファイルに書けませんでした（\(error.localizedDescription)）", symbol: "exclamationmark.triangle.fill")
+        }
+    }
+
+    static func chooseImport(router: SettingsRouter) {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [.json]
+        p.allowsMultipleSelection = false
+        p.canChooseDirectories = false
+        p.message = "Work Keying から書き出した設定ファイル（JSON）を選んでください"
+        guard p.runModal() == .OK, let url = p.url else { return }
+        // リンクをたどらずに開き、同じファイル記述子で種類と大きさを確かめて、上限まで読む（バックグラウンドで）
+        let path = url.path
+        let name = url.lastPathComponent
+        let op = importToken.begin()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = SettingsTransfer.readImportFile(path: path).flatMap(SettingsTransfer.parse)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard importToken.isCurrent(op) else { return } // 後から別のファイルを選んだ
+                    switch result {
+                    case .failure(let e): Toast.show(e.message, symbol: "exclamationmark.triangle.fill")
+                    case .success(let e): router.pendingImport = PendingImport(fileName: name, export: e)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 取り込みの確認（取り込み方・件数・変えるもの）。「取り込む」までは何も変えない。
+struct ImportReviewSheet: View {
+    @ObservedObject var model: AppModel
+    let pending: PendingImport
+    let onClose: () -> Void
+    @StateObject private var mode = Box<SettingsTransfer.ImportMode>(.merge)
+
+    var body: some View {
+        let plan = SettingsTransfer.plan(pending.export, current: model.settings, currentSnippets: model.snippets, mode: mode.value)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "square.and.arrow.down.fill").font(.system(size: 20)).foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("設定を読み込む").font(.headline)
+                    Text("\(pending.fileName) — Work Keying \(pending.export.appVersion) で書き出し")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            Picker("取り込み方", selection: $mode.value) {
+                ForEach(SettingsTransfer.ImportMode.allCases) { m in Text(m.label).tag(m) }
+            }
+            .pickerStyle(.segmented)
+            VStack(alignment: .leading, spacing: 6) {
+                Label("ルール \(plan.report.importedBindings) 件・スニペット \(plan.report.importedSnippets) 件を\(mode.value == .replace ? "今の設定と置き換えます" : "今の設定に追加します")",
+                      systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                ForEach(plan.report.notes, id: \.self) { n in
+                    Label(n, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                Label("取り込む前に、今の settings.json と snippets.json を別名（.backup-before-import-<日時>）で保存し、両方を保存して確定できたときだけ切り替えます。URL スキームの許可・履歴・ほかの設定は変えません。",
+                      systemImage: "externaldrive.badge.checkmark")
+                    .foregroundStyle(.secondary)
+            }
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+            if let reason = model.importBlockedReason {
+                Label(reason, systemImage: "xmark.octagon.fill").foregroundStyle(.red).font(.callout)
+            }
+            HStack {
+                Spacer()
+                Button("キャンセル", action: onClose).keyboardShortcut(.cancelAction)
+                Button("取り込む") {
+                    switch model.applyImport(plan) {
+                    case .success:
+                        HUD.success("設定を読み込みました（ルール \(plan.report.importedBindings)・スニペット \(plan.report.importedSnippets)）",
+                                    symbol: "square.and.arrow.down.fill")
+                        onClose()
+                    case .failure(let f):
+                        Toast.show(f.message, symbol: "exclamationmark.triangle.fill")
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.importBlockedReason != nil)
+            }
+        }
+        .padding(22)
+        .frame(width: 520)
     }
 }
 
@@ -115,6 +377,7 @@ struct SettingsView: View {
 
 struct GeneralPane: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var router: SettingsRouter
 
     var body: some View {
         Form {
@@ -126,7 +389,40 @@ struct GeneralPane: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-            } header: { Text("入力") }
+                Toggle(isOn: $model.settings.showsHUD) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("発動時に HUD を表示")
+                        Text("コピー・ショートカット・Aqua Voice の呼び出し時に、画面下部へ小さなガラスのカプセルを 0.8 秒ほど出します。フォーカスは奪いません（エラーの通知はこの設定に関係なく出ます）。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            } header: { Text("入力と表示") }
+
+            Section {
+                HStack(spacing: 10) {
+                    Button { SettingsTransferUI.export(model: model) } label: { Label("書き出す…", systemImage: "square.and.arrow.up") }
+                    Button { SettingsTransferUI.chooseImport(router: router) } label: { Label("読み込む…", systemImage: "square.and.arrow.down") }
+                    Spacer()
+                }
+            } header: { Text("設定の共有（JSON）") } footer: {
+                Text("ショートカットのルールとスニペットを JSON で書き出し・読み込みできます（社内での共有向け）。書き出すファイルはスニペット本文を含む平文なので、自分だけが読める権限で保存します。読み込むときは形式・大きさを確かめ、⌘V を使うルールは取り込まず、独自の URL スキームのルールは無効にして取り込みます。今の設定は先に別名で保存します。")
+                    .footnote()
+            }
+
+            Section {
+                LabeledContent {
+                    Button("もう一度表示…") { OnboardingController.shared.show(model: model) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("はじめのガイド（3ステップ）")
+                        Text("アクセシビリティの確認・テンプレートの選択・ショートカットの確認").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("外観") {
+                    Text(GlassBackdrop.isLiquidGlass ? "Liquid Glass（macOS 26 以降）" : "すりガラス（macOS 15 以前の互換表示）")
+                        .foregroundStyle(.secondary)
+                }
+            } header: { Text("はじめに") }
 
             if model.settings.bindings.contains(where: { $0.action == .toggleDictation }) {
             Section {
@@ -153,8 +449,11 @@ struct GeneralPane: View {
 
             Section {
                 LabeledContent("パネルを開く") {
-                    Text(model.settings.bindings.first { $0.action == .showPanel }?.combo.displayString ?? "未設定")
-                        .foregroundStyle(.secondary)
+                    if let c = model.settings.bindings.first(where: { $0.action == .showPanel })?.combo {
+                        KeyCaps(combo: c, size: 12)
+                    } else {
+                        Text("未設定").foregroundStyle(.secondary)
+                    }
                 }
                 LabeledContent {
                     if model.store.isAvailable {
@@ -171,8 +470,7 @@ struct GeneralPane: View {
                     }
                 }
                 LabeledContent("バージョン") {
-                    Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
-                        .foregroundStyle(.secondary)
+                    Text(model.appVersion).foregroundStyle(.secondary)
                 }
             } header: { Text("Work Keying") } footer: {
                 VStack(alignment: .leading, spacing: 6) {
@@ -184,11 +482,21 @@ struct GeneralPane: View {
                         Label("images フォルダを Work Keying 専用として使えないため、画像は保存しません。", systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                     }
-                    if !model.unreadableFiles.isEmpty {
-                        Label("読み込めなかったファイル（新しい版で保存された設定・移行前に複製できなかったファイルを含む）があります（\(model.unreadableFiles.joined(separator: "、"))）。上書きせずに残しており、この起動中の変更は保存されません。画像は消さず、新しい画像のコピーも取り込みません。", systemImage: "exclamationmark.triangle.fill")
+                    if model.importUnresolved {
+                        // 取り込み中の記録が残っている間は、設定・スニペットを保存しない（次の起動の復旧で消えてしまうため）
+                        Label("前回の設定の取り込みが完了していません（取り込み中の記録 \(DataStore.importJournalName) が残っています）。次の起動で取り込み前の設定に戻すため、それまで設定・スニペットの変更は保存しません。Work Keying を再起動すると、復旧をもう一度試みます。下のボタンで記録を退避すると、取り込み前には戻さず、いまの内容のまま保存を再開します（取り込み前の複製 .backup-before-import- は残ります）。", systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        Button("読めないファイルを別名で退避して、保存を再開…") { model.preserveUnreadableAndResume() }
-                            .controlSize(.small)
+                    }
+                    let unreadable = model.unreadableFiles.filter { $0 != DataStore.importJournalName }
+                    if !unreadable.isEmpty {
+                        Label("読み込めなかったファイル（新しい版で保存された設定・移行前に複製できなかったファイルを含む）があります（\(unreadable.joined(separator: "、"))）。上書きせずに残しており、この起動中の変更は保存されません。画像は消さず、新しい画像のコピーも取り込みません。", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    if !model.unreadableFiles.isEmpty {
+                        Button(unreadable.isEmpty ? "取り込み中の記録を別名で退避して、保存を再開…" : "読めないファイルを別名で退避して、保存を再開…") {
+                            model.preserveUnreadableAndResume()
+                        }
+                        .controlSize(.small)
                     }
                     if !model.saveFailedFiles.isEmpty {
                         Label("保存できませんでした（\(model.saveFailedFiles.sorted().joined(separator: "、"))）。ディスクの空きなどを確認してください。保存できるまで、履歴から外した画像も消しません。", systemImage: "exclamationmark.triangle.fill")
@@ -243,77 +551,192 @@ struct GeneralPane: View {
 
 struct SnippetsPane: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var router: SettingsRouter
     @StateObject private var _selected = Box<UUID?>(nil)
     private var selected: UUID? { get { _selected.value } nonmutating set { _selected.value = newValue } }
+    @StateObject private var _filter = Box<String>("")
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(alignment: .top, spacing: 14) {
             VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(.secondary)
+                    TextField("タイトル・タグで絞り込み", text: $_filter.value).textFieldStyle(.plain).font(.system(size: 12))
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                Divider()
                 List(selection: $_selected.value) {
-                    ForEach(model.snippets) { s in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(s.title.isEmpty ? "無題" : s.title)
-                            Text(s.keyword.isEmpty ? " " : s.keyword).font(.caption).foregroundStyle(.secondary)
+                    ForEach(visible) { s in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(s.title.isEmpty ? "無題" : s.title).lineLimit(1)
+                            HStack(spacing: 4) {
+                                if !s.keyword.isEmpty { Text(s.keyword).font(.caption).foregroundStyle(.secondary) }
+                                ForEach(s.tags.prefix(3), id: \.self) { t in TagChip(text: t, small: true) }
+                            }
                         }
+                        .padding(.vertical, 2)
                         .tag(s.id)
                     }
-                    .onMove { model.snippets.move(fromOffsets: $0, toOffset: $1) }
+                    .onMove { from, to in
+                        // 絞り込み中は並び替えない（見えていない項目との位置関係が分からないため）
+                        guard _filter.value.isEmpty else { return }
+                        model.snippets.move(fromOffsets: from, toOffset: to)
+                    }
                 }
+                .scrollContentBackground(.hidden)
                 Divider()
                 HStack(spacing: 0) {
-                    Button { addSnippet() } label: { Image(systemName: "plus").frame(width: 24, height: 22) }
-                    Divider().frame(height: 16)
-                    Button {
-                        guard let id = selected else { return }
-                        model.snippets.removeAll { $0.id == id }
-                        selected = model.snippets.first?.id
-                    } label: { Image(systemName: "minus").frame(width: 24, height: 22) }
-                        .disabled(selected == nil)
+                    Button { addSnippet() } label: { Image(systemName: "plus").frame(width: 26, height: 22) }.help("追加")
+                    Button { removeSelected() } label: { Image(systemName: "minus").frame(width: 26, height: 22) }
+                        .disabled(selected == nil).help("削除")
+                    Divider().frame(height: 14).padding(.horizontal, 4)
+                    Button { moveSelected(-1) } label: { Image(systemName: "chevron.up").frame(width: 24, height: 22) }
+                        .disabled(!canMove(-1)).help("上へ")
+                    Button { moveSelected(1) } label: { Image(systemName: "chevron.down").frame(width: 24, height: 22) }
+                        .disabled(!canMove(1)).help("下へ")
                     Spacer()
+                    Text("\(model.snippets.count) 件").font(.caption).foregroundStyle(.secondary).padding(.trailing, 6)
                 }
                 .buttonStyle(.borderless)
                 .padding(4)
             }
-            .frame(width: 210)
-            Divider()
+            .frame(width: 232)
+            .glassSurface(RoundedRectangle(cornerRadius: 14, style: .continuous), shadow: false)
             if let idx = model.snippets.firstIndex(where: { $0.id == selected }) {
-                SnippetEditor(snippet: $model.snippets[idx])
+                SnippetEditor(snippet: $model.snippets[idx], model: model, router: router)
             } else {
                 Text("スニペットを選択してください").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
         .onAppear { if selected == nil { selected = model.snippets.first?.id } }
+    }
+
+    private var visible: [Snippet] {
+        let q = PanelSearch.normalize(_filter.value)
+        guard !q.isEmpty else { return model.snippets }
+        return model.snippets.filter { s in
+            ([s.title, s.keyword] + s.tags).contains { PanelSearch.normalize($0).contains(q) }
+        }
     }
 
     private func addSnippet() {
         let s = Snippet(title: "新しいスニペット", body: "{{clipboard}}", keyword: "")
         model.snippets.append(s)
         selected = s.id
+        _filter.value = ""
+    }
+
+    private func removeSelected() {
+        guard let id = selected, let i = model.snippets.firstIndex(where: { $0.id == id }) else { return }
+        model.snippets.remove(at: i)
+        selected = model.snippets.indices.contains(i) ? model.snippets[i].id : model.snippets.last?.id
+    }
+
+    private func canMove(_ d: Int) -> Bool {
+        guard _filter.value.isEmpty, let id = selected, let i = model.snippets.firstIndex(where: { $0.id == id }) else { return false }
+        return model.snippets.indices.contains(i + d)
+    }
+
+    private func moveSelected(_ d: Int) {
+        guard canMove(d), let id = selected, let i = model.snippets.firstIndex(where: { $0.id == id }) else { return }
+        model.snippets.swapAt(i, i + d)
+    }
+}
+
+struct TagChip: View {
+    let text: String
+    var small = false
+    var body: some View {
+        Text("#" + text)
+            .font(.system(size: small ? 9.5 : 11, weight: .medium))
+            .padding(.horizontal, small ? 5 : 7)
+            .padding(.vertical, small ? 1 : 2)
+            .background(Capsule().fill(Color.purple.opacity(0.14)))
+            .foregroundStyle(Color.purple)
     }
 }
 
 struct SnippetEditor: View {
     @Binding var snippet: Snippet
+    @ObservedObject var model: AppModel
+    @ObservedObject var router: SettingsRouter
+    @StateObject private var tagText = Box<String>("")
+    @StateObject private var editingID = Box<UUID?>(nil)
 
     var body: some View {
         Form {
             Section {
                 TextField("タイトル", text: $snippet.title)
                 TextField("キーワード", text: $snippet.keyword, prompt: Text("検索用（例: yaku）"))
+                TextField("タグ", text: $tagText.value, prompt: Text("カンマ・空白区切り（例: 翻訳, AI）"))
+                    .onSubmit { commitTags() }
+                    .onChange(of: tagText.value) { commitTags() }
+                if !snippet.tags.isEmpty {
+                    HStack(spacing: 4) { ForEach(snippet.tags, id: \.self) { TagChip(text: $0) } }
+                }
             }
             Section {
                 TextEditor(text: $snippet.body)
                     .font(.system(size: 12, design: .monospaced))
-                    .frame(minHeight: 180)
+                    .frame(minHeight: 170)
                     .scrollContentBackground(.hidden)
             } header: {
                 Text("本文")
             } footer: {
-                Text("{{clipboard}} = 今のクリップボード、{{date}} = 今日の日付、{{time}} = 現在時刻")
-                    .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("変数を挿入:")
+                        ForEach(SnippetExpander.variables, id: \.name) { v in
+                            Button(v.name) { snippet.body += v.name }
+                                .font(.system(size: 11, design: .monospaced))
+                                .controlSize(.small)
+                                .help(v.detail)
+                        }
+                    }
+                    Text(SnippetExpander.variables.map { "\($0.name) = \($0.detail)" }.joined(separator: "、") + "。クリップボードが機密扱いのときはコピーを中止します。")
+                }
+                .footnote()
+            }
+            Section {
+                let assigned = model.settings.bindings.filter { $0.action == .expandSnippet(id: snippet.id) }
+                if assigned.isEmpty {
+                    Text("割り当てはありません").foregroundStyle(.secondary)
+                } else {
+                    ForEach(assigned) { b in
+                        HStack {
+                            KeyCaps(combo: b.combo, size: 11)
+                            if !b.enabled { Text("無効").font(.caption).foregroundStyle(.secondary) }
+                            Spacer()
+                        }
+                    }
+                }
+                Button { assignShortcut() } label: { Label("ショートカットを割り当て…", systemImage: "keyboard") }
+            } header: { Text("ショートカット") } footer: {
+                Text("テンキーなどのキー1つで、このスニペットを展開してクリップボードへコピーできます（貼り付けは ⌘V）。").footnote()
             }
         }
         .formStyle(.grouped)
+        .onAppear { syncTagText() }
+        .onChange(of: snippet.id) { syncTagText() }
+    }
+
+    private func syncTagText() {
+        editingID.value = snippet.id
+        tagText.value = snippet.tags.joined(separator: ", ")
+    }
+
+    private func commitTags() {
+        guard editingID.value == snippet.id else { return }
+        let parsed = Snippet.parseTags(tagText.value)
+        if parsed != snippet.tags { snippet.tags = parsed }
+    }
+
+    /// 空いている F13〜F20 を仮のトリガーにして、ショートカットの編集シートを開く（保存するまで一覧には入らない）。
+    private func assignShortcut() {
+        router.pendingEdit = ShortcutBinding(combo: ShortcutsPane.spareCombo(model.settings.bindings), action: .expandSnippet(id: snippet.id))
+        withAnimation { router.section = .shortcuts }
     }
 }
 

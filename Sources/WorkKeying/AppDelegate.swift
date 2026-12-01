@@ -13,6 +13,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var debouncer = ActionDebouncer(interval: 0.25)
     /// `--demo`（スクリーンショット用）。実際のクリップボードを読まず、グローバルショートカットも登録しない
     private var isDemo = false
+    /// 一時停止中（ショートカットを外し、クリップボードを取り込まない）。起動し直すと解除される
+    private var isPaused = false
+    private var pauseItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = ProcessInfo.processInfo.arguments
@@ -41,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel = PanelController(model: model, copier: copier)
         settingsWindow = SettingsWindowController(model: model)
         panel.onOpenSettings = { [weak self] in self?.settingsWindow.show() }
+        // 音声入力のキーを押し続けている間は、メニューバーのアイコンを「録音中」にする
+        KeyOutput.shared.onHoldChange = { [weak self] in self?.updateStatusIcon() }
 
         setupStatusItem()
         if !demo { monitor.start() } // 見本データのときは実際のクリップボードを読まない
@@ -51,23 +56,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onImagesInvalidated = { [weak monitor] in monitor?.invalidatePendingImages() }
         applySettings(model.settings)
         model.onSettingsChanged = { [weak self] s in self?.applySettings(s) }
+        // スニペットを消したら、それを指すルールの登録を外す（削除済みのスニペットのルールは実行しない）
+        model.onSnippetsChanged = { [weak self] in
+            guard let self else { return }
+            self.applySettings(self.model.settings)
+        }
 
         // アクセシビリティは ⌘ 空打ち・音声入力トグルを使うときだけ求める（履歴・スニペットのコピーには不要）
 
+        switch model.importRecovery {
+        case .restored:
+            Toast.show("前回の設定の取り込みが途中で止まっていたため、取り込み前の設定に戻しました", symbol: "arrow.uturn.backward.circle.fill")
+        case .failed:
+            Toast.show("前回の設定の取り込みが途中で止まっていますが、取り込み前への復旧を完了できませんでした。設定・スニペットの変更は保存しません。設定 › 一般 を確認してください",
+                       symbol: "exclamationmark.triangle.fill")
+        case .none: break
+        }
         if !model.store.isAvailable {
             Toast.show("データの保存先を使えないため、履歴と設定は保存されません", symbol: "exclamationmark.triangle.fill")
-        } else if !model.unreadableFiles.isEmpty {
+        } else if model.unreadableFiles.contains(where: { $0 != DataStore.importJournalName }) {
             Toast.show("保存ファイルを読み込めなかったため、上書きせずに残しています。設定 › 一般 を確認してください", symbol: "exclamationmark.triangle.fill")
         } else if !model.legacyDataLocations.isEmpty {
             Toast.show("以前の保存先（WORK_KEYING_DATA_DIR）のデータは読み込みません。設定 › 一般 を確認してください", symbol: "info.circle.fill")
         }
 
-        if args.contains("--show-panel") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.panel.show() } }
+        func value(_ flag: String) -> String? {
+            args.firstIndex(of: flag).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+        }
+        if args.contains("--show-panel") {
+            // --panel-scope snippets / --panel-query yaku（スクリーンショット用）
+            if let sc = value("--panel-scope").flatMap(PanelScope.init(rawValue:)) { panel.state.scope = sc }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                self.panel.show()
+                if let sc = value("--panel-scope").flatMap(PanelScope.init(rawValue:)) { self.panel.state.scope = sc }
+                if let q = value("--panel-query") { self.panel.state.query = q }
+                if let h = value("--panel-hover").flatMap(Int.init) {
+                    let list = self.panel.state.entries
+                    if list.indices.contains(h) { self.panel.state.hoveredID = list[h].id }
+                }
+            }
+        }
         if args.contains("--show-settings") { settingsWindow.show(section: .shortcuts) }
-        if let i = args.firstIndex(of: "--settings-section"), i + 1 < args.count, let s = SettingsSection(rawValue: args[i + 1]) {
+        if let mode = value("--shortcuts-view").flatMap(ShortcutsViewMode.init(rawValue:)) { settingsWindow.router.shortcutsView = mode }
+        if let s = value("--settings-section").flatMap(SettingsSection.init(rawValue:)) {
             // --edit-binding N: N 番目の割り当ての編集画面を開く（スクリーンショット用）
-            let edit = args.firstIndex(of: "--edit-binding").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
-            settingsWindow.show(section: s, editIndex: edit)
+            settingsWindow.show(section: s, editIndex: value("--edit-binding").flatMap(Int.init))
+        }
+        if let m = value("--hud") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { HUD.success(m, symbol: "waveform") } }
+        // 初回（設定未完了）だけオンボーディングを開く。見本データでは --show-onboarding のときだけ
+        if demo ? args.contains("--show-onboarding") : model.needsOnboarding {
+            OnboardingController.shared.show(model: model, step: value("--onboarding-step").flatMap(Int.init) ?? 0)
         }
     }
 
@@ -119,9 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applySettings(_ s: AppSettings) {
+        HUD.enabled = s.showsHUD
         guard !isDemo else { return } // 見本データのときはキーを奪わない（普段使いの Work Keying と衝突しない）
-        HotKeyCenter.shared.register(s)
-        if s.commandKanaSwitch {
+        HotKeyCenter.shared.register(s, snippetIDs: Set(model.snippets.map(\.id)))
+        if s.commandKanaSwitch && !isPaused {
             if !CommandKanaTap.shared.start() { Permissions.requestAccessibility() }
         } else {
             CommandKanaTap.shared.stop()
@@ -135,6 +174,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleHotKey(_ binding: ShortcutBinding, pressed: Bool) {
         if !pressed {
             KeyOutput.shared.release(owner: binding.id)
+            return
+        }
+        // パネルの表示中は、パネルの操作キー（⌘1〜9・⇧↩ など）をパネルの操作として扱う。
+        // 同じキーのグローバルショートカットがあっても、画面のキー表示どおりに動かす（v0.3 レビュー 中6）
+        if panel.isVisible, let cmd = PanelKeyCommand.from(combo: binding.combo) {
+            panel.perform(cmd)
             return
         }
         // 間引くのは同じバインディングの連打だけ（別のキー・別の操作は通す）
@@ -157,8 +202,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .toggleDictation:
             guard requireAccessibility("音声入力を切り替えられません") else { return }
             switch model.settings.validated().dictationTrigger {
-            case .doubleControl: report(KeyOutput.shared.doubleControl(), sending: .doubleControlKey)
-            case .combo(let c): report(KeyOutput.shared.sendOnce(c), sending: c) // 予約キー（⌘V）は validated() で除かれる
+            case .doubleControl: report(KeyOutput.shared.doubleControl(), sending: .doubleControlKey, done: ("音声入力", "mic.fill"))
+            case .combo(let c): report(KeyOutput.shared.sendOnce(c), sending: c, done: ("音声入力", "mic.fill")) // 予約キー（⌘V）は validated() で除かれる
             }
         case .expandSnippet(let id):
             copier.copySnippet(id: id)
@@ -169,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .sendKeys(let combo):
             guard ShortcutValidator.sendRejection(combo) == nil else { NSSound.beep(); return } // 予約キー（⌘V）は送らない
             guard requireAccessibility("ショートカットを送れません") else { return }
-            report(KeyOutput.shared.sendOnce(combo), sending: combo)
+            report(KeyOutput.shared.sendOnce(combo), sending: combo, done: ("\(combo.displayString) を送信", "keyboard"))
         }
     }
 
@@ -184,7 +229,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch URLActionPolicy.check(raw, approvals: model.settings.urlSchemeApprovals, currentHandler: URLHandler.ref(of: handler)) {
         case .success(let url):
             if URLActionPolicy.webSchemes.contains(url.scheme?.lowercased() ?? "") {
-                if !NSWorkspace.shared.open(url) { fail("URL を開けませんでした") } // Web ページは既定のブラウザーで開く
+                // Web ページは既定のブラウザーで開く
+                if NSWorkspace.shared.open(url) { HUD.success("\(url.host ?? "URL") を開きます", symbol: "link") } else { fail("URL を開けませんでした") }
             } else {
                 // 独自スキームは、いま確かめたアプリを指定して開く（既定のアプリの設定に任せない）
                 URLHandler.open(url, withApplicationAt: handler) { error in if let error { fail(error) } }
@@ -199,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch v.method {
         case .systemDictation:
             guard requireAccessibility("音声入力を切り替えられません") else { return }
-            report(KeyOutput.shared.doubleControl(), sending: .doubleControlKey)
+            report(KeyOutput.shared.doubleControl(), sending: .doubleControlKey, done: ("音声入力", "mic.fill"))
         case .activateApp:
             AppLocator.activate(bundleID: v.bundleID, name: v.appName) { error in
                 if let error { Toast.show(error, symbol: "exclamationmark.triangle.fill") }
@@ -218,15 +264,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return
             }
-            report(v.method == .tap ? KeyOutput.shared.sendOnce(v.key) : KeyOutput.shared.hold(v.key, owner: bindingID), sending: v.key)
+            report(v.method == .tap ? KeyOutput.shared.sendOnce(v.key) : KeyOutput.shared.hold(v.key, owner: bindingID), sending: v.key,
+                   done: ("\(appLabel) 起動", "waveform"))
         }
     }
 
-    /// 送出の結果を知らせる。送れなかった・同じキーコードを押し続けているので送らなかったときだけ通知する。
-    private func report(_ outcome: KeyOutput.Outcome, sending key: KeyCombo) {
+    /// 送出の結果を知らせる。送れたときは HUD（設定で OFF にできる。フォーカスは奪わない）、
+    /// 送れなかった・同じキーコードを押し続けているので送らなかったときは通知する。
+    private func report(_ outcome: KeyOutput.Outcome, sending key: KeyCombo, done: (message: String, symbol: String)? = nil) {
         switch outcome {
         case .sent:
-            break
+            if let done { HUD.success(done.message, symbol: done.symbol) }
         case .failed:
             Toast.show("\(key.displayString) を送れませんでした", symbol: "exclamationmark.triangle.fill")
         case .blocked(let held):
@@ -248,27 +296,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = statusItem.button {
-            let img = NSImage(systemSymbolName: "command.square", accessibilityDescription: "Work Keying")
-            img?.isTemplate = true
-            button.image = img
-        }
+        updateStatusIcon()
         let menu = NSMenu()
         let open = NSMenuItem(title: "パネルを開く", action: #selector(openPanel), keyEquivalent: "")
         open.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
         menu.addItem(open)
+        let pause = NSMenuItem(title: "一時停止", action: #selector(togglePause), keyEquivalent: "")
+        pause.image = NSImage(systemSymbolName: "pause.circle", accessibilityDescription: nil)
+        pause.toolTip = "ショートカットとクリップボードの取り込みを止めます（もう一度選ぶと再開）"
+        menu.addItem(pause)
+        pauseItem = pause
         menu.addItem(.separator())
         let settings = NSMenuItem(title: "設定…", action: #selector(openSettings), keyEquivalent: ",")
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         menu.addItem(settings)
+        let guide = NSMenuItem(title: "はじめのガイド…", action: #selector(openOnboarding), keyEquivalent: "")
+        guide.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+        menu.addItem(guide)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Work Keying を終了", action: #selector(quit), keyEquivalent: "q"))
         for item in menu.items { item.target = self }
         statusItem.menu = menu
     }
 
+    /// メニューバーのアイコンを今の状態（通常 / 一時停止 / 録音中）に合わせる。SF Symbols のモノクロのテンプレート画像。
+    private func updateStatusIcon() {
+        guard let button = statusItem?.button else { return }
+        let state = MenuBarState.resolve(paused: isPaused, holdingVoiceKey: KeyOutput.shared.isHolding)
+        let img = NSImage(systemSymbolName: state.symbolName, accessibilityDescription: state.accessibilityLabel)
+        img?.isTemplate = true
+        button.image = img
+        button.toolTip = state.accessibilityLabel
+        pauseItem?.state = isPaused ? .on : .off
+        pauseItem?.title = isPaused ? "再開" : "一時停止"
+    }
+
+    /// 一時停止: ショートカットを外し（押し続けているキーは離す）、クリップボードを取り込まない。再開で元に戻す。
+    @objc private func togglePause() {
+        isPaused.toggle()
+        HotKeyCenter.shared.setPaused(isPaused)
+        monitor.setPaused(isPaused)
+        if isPaused { CommandKanaTap.shared.stop() } else { applySettings(model.settings) }
+        updateStatusIcon()
+        HUD.success(isPaused ? "一時停止しました" : "再開しました", symbol: isPaused ? "pause.circle.fill" : "play.circle.fill")
+    }
+
     @objc private func openPanel() { DispatchQueue.main.async { self.panel.show() } }
     @objc private func openSettings() { settingsWindow.show() }
+    @objc private func openOnboarding() { OnboardingController.shared.show(model: model) }
     @objc private func quit() { NSApp.terminate(nil) }
 }
 
@@ -280,31 +355,48 @@ enum DemoData {
 
         var h = ClipboardHistory(limit: 300)
         let now = Date()
-        let texts: [(String, TimeInterval)] = [
-            ("https://example.com/work-keying/pull/1", 3600 * 5),
-            ("週次レポート: 売上 +12%・問い合わせ 38 件・次回の打ち合わせは木曜 15:00", 3600 * 3),
-            ("let panel = KeyPanel(contentRect: rect, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)", 3600 * 2),
-            ("12/8 リリース準備チェックリスト\n- 変更履歴\n- スクリーンショット\n- 配布用 DMG", 1800),
-            ("https://www.apple.com/jp/macos/", 600),
-            ("お世話になっております。先日はお打ち合わせのお時間をいただきありがとうございました。", 120),
+        // コピー元は macOS 標準のアプリ（一覧にアプリのアイコンを出す）
+        let texts: [(String, TimeInterval, String)] = [
+            ("https://example.com/work-keying/pull/1", 3600 * 26, "com.apple.Safari"),
+            ("週次レポート: 売上 +12%・問い合わせ 38 件・次回の打ち合わせは木曜 15:00", 3600 * 3, "com.apple.Notes"),
+            ("let panel = KeyPanel(contentRect: rect, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)", 3600 * 2, "com.apple.Terminal"),
+            ("12/8 リリース準備チェックリスト\n- 変更履歴\n- スクリーンショット\n- 配布用 DMG", 1800, "com.apple.Notes"),
+            ("https://www.apple.com/jp/macos/", 600, "com.apple.Safari"),
+            ("  お世話になっております。先日はお打ち合わせのお時間をいただきありがとうございました。  ", 120, "com.apple.mail"),
         ]
-        for (t, ago) in texts {
-            h.add(ClipboardItem.fromText(t, now: now.addingTimeInterval(-ago))!)
+        for (t, ago, src) in texts {
+            h.add(ClipboardItem.fromText(t, sourceBundleID: src, now: now.addingTimeInterval(-ago))!)
         }
         // スクショ風の画像
         if let png = sampleImagePNG() {
             let name = "\(UUID().uuidString).png"
             try? store.writeImage(png, fileName: name)
             h.add(ClipboardItem(kind: .image, imageFileName: name, imageWidth: 1440, imageHeight: 900,
-                                contentHash: "i:demo", createdAt: now.addingTimeInterval(-40)))
+                                contentHash: "i:demo", createdAt: now.addingTimeInterval(-40), sourceBundleID: "com.apple.Preview"))
         }
         if let id = h.items.first(where: { $0.text?.hasPrefix("12/8") == true })?.id { h.togglePin(id: id) }
         store.saveHistory(h)
-        // 設定画面の見本: v0.2 の自由ショートカット（テンキー・Aqua Voice・URL・キー送出）
+        // スニペットの見本（タグ・変数つき）
+        var snippets = Snippet.defaults
+        for i in snippets.indices {
+            snippets[i].tags = [["翻訳", "AI"], ["要約", "AI"], ["開発"], ["メール"]][i % 4]
+        }
+        let daily = Snippet(title: "日報の見出し", body: "## {{date}} 日報\n- 作成: {{datetime}}\n- 今日やったこと:\n- 明日やること:", keyword: "nippo", tags: ["日報", "定型"])
+        snippets.insert(daily, at: 0)
+        store.saveSnippets(snippets)
+        // 設定画面の見本: 自由ショートカット（テンキー・Aqua Voice・スニペット・URL・キー送出）
         var s = AppSettings()
         _ = ShortcutTemplate.append(ShortcutBinding.numpadPreset(), to: &s.bindings)
+        s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypad4, modifiers: KeyCombo.shift),
+                                          action: .expandSnippet(id: daily.id)))
+        s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypad5, modifiers: KeyCombo.shift),
+                                          action: .expandSnippet(id: snippets[1].id)))
+        s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypadMinus, modifiers: KeyCombo.shift),
+                                          action: .activateApp(bundleID: "com.apple.Notes", name: "Notes")))
         s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypadMultiply, modifiers: KeyCombo.shift),
                                           action: .openURL("https://github.com/"), enabled: false))
+        s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypadEnter, modifiers: KeyCombo.shift),
+                                          action: .sendKeys(KeyCombo(keyCode: 0x24, modifiers: KeyCombo.cmd))))
         store.saveSettings(s)
         return paths
     }

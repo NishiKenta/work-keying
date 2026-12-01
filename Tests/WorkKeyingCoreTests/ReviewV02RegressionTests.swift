@@ -144,7 +144,7 @@ struct V02UnconfirmedImageTests {
 
 @Suite("v0.2 中3: 新しい版の設定は上書きしない")
 struct V02NewerSettingsTests {
-    @Test("version 3・未知の項目を含む設定は、読めた内容で動くが書き込み不可・移行対象外")
+    @Test("この版より新しい version・未知の項目を含む設定は、読めた内容で動くが書き込み不可・移行対象外")
     func newerVersionIsReadOnly() throws {
         let root = tempDir("wk-v02-newer")
         defer { try? fm.removeItem(at: root) }
@@ -152,7 +152,7 @@ struct V02NewerSettingsTests {
         var s = AppSettings()
         s.historyLimit = 500
         var obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(s)) as! [String: Any]
-        obj["version"] = 3
+        obj["version"] = AppSettings.currentVersion + 1 // v0.3 で 3 が現行になったので、常に「次の版」を使う
         obj["futureOption"] = ["a": 1]
         let raw = try JSONSerialization.data(withJSONObject: obj)
         try raw.write(to: store.paths.settings)

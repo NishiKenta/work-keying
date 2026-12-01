@@ -169,23 +169,23 @@ struct SearchTests {
 
     @Test("AND 検索・大文字小文字無視")
     func andSearch() {
-        let r = PanelSearch.entries(query: "GITHUB keying", scope: .clipboard, snippets: snippets, history: history)
+        let r = PanelSearch.entries(query: "GITHUB keying", scope: .text, snippets: snippets, history: history)
         #expect(r.count == 1)
-        #expect(PanelSearch.entries(query: "github zzz", scope: .clipboard, snippets: snippets, history: history).isEmpty)
+        #expect(PanelSearch.entries(query: "github zzz", scope: .text, snippets: snippets, history: history).isEmpty)
     }
 
     @Test("ひらがな⇔カタカナ・全角⇔半角を区別しない")
     func japaneseNormalize() {
-        #expect(PanelSearch.entries(query: "かたかな", scope: .clipboard, snippets: [], history: history).count == 1)
-        #expect(PanelSearch.entries(query: "abc", scope: .clipboard, snippets: [], history: history).count == 1)
-        #expect(PanelSearch.entries(query: "会議　メモ", scope: .clipboard, snippets: [], history: history).count == 1)
+        #expect(PanelSearch.entries(query: "かたかな", scope: .text, snippets: [], history: history).count == 1)
+        #expect(PanelSearch.entries(query: "abc", scope: .text, snippets: [], history: history).count == 1)
+        #expect(PanelSearch.entries(query: "会議　メモ", scope: .text, snippets: [], history: history).count == 1)
     }
 
     @Test("スコープで絞り込む・Tab で循環する")
     func scope() {
         #expect(PanelSearch.entries(query: "", scope: .snippets, snippets: snippets, history: history).count == 2)
-        #expect(PanelSearch.entries(query: "", scope: .clipboard, snippets: snippets, history: history).count == 3)
-        #expect(PanelScope.all.next == .clipboard)
+        #expect(PanelSearch.entries(query: "", scope: .text, snippets: snippets, history: history).count == 3)
+        #expect(PanelScope.all.next == .text)
         #expect(PanelScope.snippets.next == .all)
     }
 

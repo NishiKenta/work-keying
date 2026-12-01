@@ -16,7 +16,11 @@ final class SystemPasteboardItem: PasteboardItemAccess {
     func string(forType type: String) -> String? { item.string(forType: NSPasteboard.PasteboardType(type)) }
 }
 
-/// NSPasteboard.general の Core 用アダプタ。メインスレッドからだけ使う。
+/// NSPasteboard.general の Core 用アダプタ。
+///
+/// NSPasteboard は、同時に1つのスレッドからだけ使う。普段はメインスレッドだけが使い、`{{clipboard}}` の本文を読む間だけ
+/// CopyService の読み取り用キューに貸す（ClipboardMonitor.lendPasteboard 〜 reclaimPasteboard）。貸している間、
+/// メインスレッドの監視・プレビュー・コピーはこのアダプタに触れない。
 final class SystemPasteboard: PasteboardAccess, @unchecked Sendable {
     static let shared = SystemPasteboard()
     private let pb = NSPasteboard.general
@@ -58,6 +62,13 @@ final class ClipboardMonitor {
     private let imageQueue = DispatchQueue(label: "work-keying.images", qos: .utility)
     /// 世代ごとの機密判定。監視・プレビュー・スニペットのコピーで共有する（一度機密なら時間で許可に戻さない）。
     let ledger = ProtectionLedger()
+    /// `{{clipboard}}` の本文をメインスレッド以外で読んでいる間は true（CopyService が切り替える）。
+    /// その間、メインスレッドでは NSPasteboard に触れない（監視は次の回に回し、プレビューは本文なしの表示にし、
+    /// 新しいコピーは受け付けない）。
+    private(set) var isLendingPasteboard = false
+    private var lentChangeCount = 0
+    /// 再開した直後の1回は、取り込まずに判定だけを記録する（下の setPaused）
+    private var judgeOnlyNextPoll = false
 
     init(model: AppModel) {
         self.model = model
@@ -94,9 +105,25 @@ final class ClipboardMonitor {
                     recent: recentApps.recent(now: ProcessInfo.processInfo.systemUptime))
     }
 
-    /// スニペットのプレビュー用。監視・コピーと同じ手掛かりと共有の機密判定で読む。
+    /// スニペットのプレビュー用。監視・コピーと同じ手掛かりと共有の機密判定で、機密かどうかだけを見る（本文は読まない）。
     func clipboardTextState() -> ClipboardTextState {
-        ClipboardPreview.textState(pb, hints: currentHints(), excluded: Set(model.settings.excludedBundleIDs), ledger: ledger)
+        guard !isLendingPasteboard else { return .unstable }
+        return ClipboardPreview.metadataState(pb, hints: currentHints(), excluded: Set(model.settings.excludedBundleIDs), ledger: ledger)
+    }
+
+    /// 判定済みの世代 changeCount の本文を、これからメインスレッド以外で読む。reclaimPasteboard までメインスレッドでは
+    /// NSPasteboard に触れない。
+    func lendPasteboard(changeCount: Int) {
+        isLendingPasteboard = true
+        lentChangeCount = changeCount
+    }
+
+    /// 本文の読み取りが終わった（メインスレッドで呼ぶ）。読んでいる間に別のコピーがあったら、その世代は機密として記録する
+    /// （コピーした時点の前面アプリで判定できなかったため。履歴にも入れない）。
+    func reclaimPasteboard() {
+        guard isLendingPasteboard else { return }
+        isLendingPasteboard = false
+        ClipboardJudgement.protectUnobserved(pb, since: lentChangeCount, ledger: ledger)
     }
 
     /// 自分のコピーだと確定した世代だけを読み飛ばす（それより新しい別アプリのコピーは取り込む）。
@@ -108,7 +135,32 @@ final class ClipboardMonitor {
     /// 処理中の画像の結果を捨てる（履歴の消去・画像保存 OFF・除外設定の変更時）。
     func invalidatePendingImages() { ingest.invalidate() }
 
+    /// 一時停止中は取り込まない。再開したときは、停止中のコピーを取り込まずに今の世代から監視し直す
+    /// （停止中のコピーの機密判定だけは、本文を読まずに記録する）。
+    private(set) var isPaused = false
+    func setPaused(_ paused: Bool) {
+        guard paused != isPaused else { return }
+        isPaused = paused
+        if paused {
+            ingest.invalidate()
+        } else {
+            // 停止中の世代は判定済み（下の poll）。取り残しがあれば、判定だけ記録して読み飛ばす
+            // （判定できなかった世代は読み飛ばさない。判定より先に「確認済み」にしないため）
+            judgeOnlyNextPoll = true
+            poll()
+        }
+    }
+
     func poll() {
+        // 本文をメインスレッド以外で読んでいる間は触れない（読み終わった後の回で取り直す）
+        guard !isLendingPasteboard else { return }
+        if isPaused || judgeOnlyNextPoll {
+            judgeOnlyNextPoll = false
+            // 停止中も機密判定だけは普段と同じ時点で記録する（本文は読まず、履歴にも入れない）
+            lastChangeCount = ClipboardJudgement.observeWhilePaused(pb, lastChangeCount: lastChangeCount, hints: currentHints(),
+                                                                    excluded: Set(model.settings.excludedBundleIDs), ledger: ledger)
+            return
+        }
         let settings = model.settings
         let outcome = ClipboardCapture.capture(
             from: pb,
@@ -320,6 +372,10 @@ final class KeyOutput {
     }
 
     private var holds = HoldLedger()
+    /// 押し続けているキーが変わった（メニューバーのアイコンの「録音中」表示に使う）
+    var onHoldChange: (() -> Void)?
+    /// 音声入力などのキーを押し続けているか
+    var isHolding: Bool { !holds.heldKeys.isEmpty }
     /// 割り当てごとの押しっぱなしの上限タイマー（離した通知が来ない場合でもキーを押したままにしない）
     private var holdTimers: [UUID: DispatchWorkItem] = [:]
     /// key-up を送れなかったキーの再試行
@@ -372,12 +428,14 @@ final class KeyOutput {
         let work = DispatchWorkItem { MainActor.assumeIsolated { KeyOutput.shared.release(owner: owner) } }
         holdTimers[owner] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxHold, execute: work)
+        onHoldChange?()
         return .sent
     }
 
     func release(owner: UUID) {
         holdTimers.removeValue(forKey: owner)?.cancel()
         if let key = holds.release(owner: owner) { sendUp(key) }
+        onHoldChange?()
     }
 
     /// 押し続けているキーをすべて離す（ホットキーを登録し直す・一時停止する・終了するとき）。
@@ -385,6 +443,7 @@ final class KeyOutput {
         for (_, w) in holdTimers { w.cancel() }
         holdTimers.removeAll()
         for key in holds.releaseAll() { sendUp(key) }
+        onHoldChange?()
     }
 
     /// key-up を送る。送れなければ（権限の失効など）覚えておき、送れるまで1秒ごとに再試行する。
@@ -414,7 +473,9 @@ final class KeyOutput {
 /// 履歴・スニペットを選んだときの処理。クリップボードへコピーするだけで、⌘V は送らない（自動ペーストは v0.1 の範囲外）。
 ///
 /// 1. 画像はファイルをバックグラウンドで読む（選んだ時点の世代を基準にし、待つ間の新しいコピーは上書きしない）
-/// 2. スニペットは ClipboardCopier.prepare — 除外判定と本文を同じ世代・監視と同じ手掛かり・共有の機密判定で読む（機密なら中止）
+/// 2. スニペットは ClipboardCopier.prepare — 除外判定と本文を同じ世代・監視と同じ手掛かり・共有の機密判定で読む（機密なら中止）。
+///    `{{clipboard}}` を使うスニペットは、機密の判定（メインスレッド）→ 本文の取得（読み取り用のキュー）→ 展開と書き込み
+///    （メインスレッド）の順に行い、本文の取得でメインスレッドを待たせない（大きな本文・応答の遅い提供元。v0.3 第3回レビュー 中3）
 /// 3. 1回だけ書く。元の内容の保存・復元はしない（貼り付けはユーザーが ⌘V で行う）
 @MainActor
 final class CopyService {
@@ -423,45 +484,83 @@ final class CopyService {
     private let copier = ClipboardCopier(pasteboard: SystemPasteboard.shared)
     private var token = OperationToken()
     private let fileQueue = DispatchQueue(label: "work-keying.copy-files", qos: .userInitiated)
+    /// `{{clipboard}}` の本文を読むキュー（直列。読んでいる間、メインスレッドは NSPasteboard に触れない）
+    private let clipboardQueue = DispatchQueue(label: "work-keying.clipboard-text", qos: .userInitiated)
 
     init(model: AppModel, monitor: ClipboardMonitor) {
         self.model = model
         self.monitor = monitor
     }
 
-    func copy(_ entry: PanelEntry) {
+    func copy(_ entry: PanelEntry, transform: TextTransform = .none) {
+        // 前のスニペットがクリップボードの本文を読んでいる間は、NSPasteboard に触れずに断る
+        guard !monitor.isLendingPasteboard else {
+            Toast.show("前のスニペットがクリップボードを読み取り中です。少し待ってから、もう一度試してください", symbol: "hourglass")
+            return
+        }
         let op = token.begin() // 前の読み込み待ちは無効になる
         let baseline = SystemPasteboard.shared.changeCount
-        loadContent(entry) { [weak self] content, touchID in
+        loadContent(entry, transform: transform) { [weak self] content, touchID in
             guard let self, self.token.isCurrent(op) else { return }
             guard let content else {
-                Toast.show("履歴の内容を読み込めませんでした", symbol: "exclamationmark.triangle.fill")
+                Toast.show(transform == .trimmed ? "空白を除くと空になるため、コピーしませんでした" : "履歴の内容を読み込めませんでした",
+                           symbol: "exclamationmark.triangle.fill")
                 return
             }
-            let prep = self.copier.prepare(
-                content,
-                baselineChangeCount: touchID == nil ? nil : baseline,
-                hints: self.monitor.currentHints(),
-                excluded: Set(self.model.settings.excludedBundleIDs),
-                ledger: self.monitor.ledger
-            )
-            guard case .ready(let prepared) = prep else {
-                if case .blocked(let reason) = prep { Toast.show(reason, symbol: "lock.fill") }
+            guard case .snippet(let snippet) = content, snippet.usesClipboard else {
+                self.finish(content, fetched: nil, baseline: touchID == nil ? nil : baseline, touchID: touchID, transform: transform)
                 return
             }
-            switch self.copier.write(prepared) {
-            case .copied(let gen):
-                self.monitor.skipOwnChange(gen)
-                if let touchID { self.model.touch(touchID) }
-                Toast.show(touchID == nil ? "スニペットをコピーしました（⌘V で貼り付け）" : "コピーしました（⌘V で貼り付け）",
-                           symbol: "doc.on.clipboard.fill")
-            case .clipboardChanged:
-                Toast.show("読み込み中に新しいコピーがあったため中止しました", symbol: "exclamationmark.triangle.fill")
-            case .superseded:
-                Toast.show("直後に別のコピーがあったため、そちらを残しました", symbol: "exclamationmark.triangle.fill")
-            case .failed:
-                Toast.show("クリップボードへのコピーに失敗しました", symbol: "exclamationmark.triangle.fill")
+            // {{clipboard}}: 1/3 本文を読まずに、機密でないことだけを確かめる
+            let excluded = Set(self.model.settings.excludedBundleIDs)
+            switch self.copier.clipboardGate(hints: self.monitor.currentHints(), excluded: excluded, ledger: self.monitor.ledger) {
+            case .blocked(let reason):
+                Toast.show(reason, symbol: "lock.fill")
+            case .open(let gen):
+                // 2/3 判定した世代の本文を、メインスレッド以外で読む（読んでいる間、メインスレッドは NSPasteboard に触れない）
+                let monitor = self.monitor
+                let pb = SystemPasteboard.shared
+                monitor.lendPasteboard(changeCount: gen)
+                self.clipboardQueue.async {
+                    let fetched = ClipboardCopier.fetchClipboardText(pb, changeCount: gen, excluded: excluded)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            monitor.reclaimPasteboard()
+                            // 3/3 今の世代をもう一度判定し、取得した世代と同じときだけ展開して書く
+                            self.finish(content, fetched: fetched, baseline: nil, touchID: nil, transform: transform)
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    /// 準備（機密の判定・展開）をして、1回だけ書く。
+    private func finish(_ content: CopyContent, fetched: ClipboardTextFetch?, baseline: Int?, touchID: UUID?, transform: TextTransform) {
+        let prep = copier.prepare(
+            content,
+            baselineChangeCount: baseline,
+            hints: monitor.currentHints(),
+            excluded: Set(model.settings.excludedBundleIDs),
+            ledger: monitor.ledger,
+            transform: transform,
+            fetched: fetched
+        )
+        guard case .ready(let prepared) = prep else {
+            if case .blocked(let reason) = prep { Toast.show(reason, symbol: "lock.fill") }
+            return
+        }
+        switch copier.write(prepared) {
+        case .copied(let gen):
+            monitor.skipOwnChange(gen)
+            if let touchID { model.touch(touchID) }
+            HUD.success(touchID == nil ? "スニペットをコピーしました" : transform.doneMessage, symbol: "doc.on.clipboard.fill")
+        case .clipboardChanged:
+            Toast.show("読み込み中に新しいコピーがあったため中止しました", symbol: "exclamationmark.triangle.fill")
+        case .superseded:
+            Toast.show("直後に別のコピーがあったため、そちらを残しました", symbol: "exclamationmark.triangle.fill")
+        case .failed:
+            Toast.show("クリップボードへのコピーに失敗しました", symbol: "exclamationmark.triangle.fill")
         }
     }
 
@@ -472,16 +571,16 @@ final class CopyService {
     }
 
     /// 書き込む内容を用意する。画像ファイルの読み込みはバックグラウンドで行う。
-    private func loadContent(_ entry: PanelEntry, completion: @escaping @MainActor @Sendable (CopyContent?, UUID?) -> Void) {
+    private func loadContent(_ entry: PanelEntry, transform: TextTransform,
+                             completion: @escaping @MainActor @Sendable (CopyContent?, UUID?) -> Void) {
         switch entry {
         case .snippet(let s):
             completion(.snippet(s), nil)
         case .clip(let item):
             switch item.kind {
             case .text, .url:
-                guard let text = item.text else { completion(nil, nil); return }
-                var reps = [PasteboardType.utf8Text: Data(text.utf8)]
-                if item.kind == .url { reps[PasteboardType.url] = Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8) }
+                // 書式なし・空白を除く変換は Core（CopyRepresentations）で行う
+                guard let reps = CopyRepresentations.text(for: item, transform: transform) else { completion(nil, nil); return }
                 completion(.item(reps), item.id)
             case .image:
                 guard let name = item.imageFileName, model.store.imagesAvailable else { completion(nil, nil); return }
@@ -503,7 +602,10 @@ final class CopyService {
 @MainActor
 final class HotKeyCenter: ObservableObject {
     private var refs: [EventHotKeyRef] = []
-    private var bindings: [UInt32: ShortcutBinding] = [:]
+    /// 登録 ID → 割り当て。ID は登録のたびに増やし使い回さない（登録し直す前のイベントを新しいルールに対応付けない）
+    private var registry = HotKeyRegistry<ShortcutBinding>()
+    /// 今あるスニペットの ID（削除済みのスニペットを指すルールは登録しない）
+    private var lastSnippetIDs: Set<UUID>?
     private var handlerInstalled = false
     /// 押した（true）・離した（false）。離した通知はホールド式の音声入力で使う
     var onAction: ((ShortcutBinding, Bool) -> Void)?
@@ -515,32 +617,46 @@ final class HotKeyCenter: ObservableObject {
     @Published private(set) var handlerFailed = false
     /// キーの録音中は登録しない。録音が終わったら最後の設定で登録し直す
     private(set) var isSuspended = false
+    /// 一時停止中（メニューバーの「一時停止」）は登録しない。再開で最後の設定を登録し直す
+    private(set) var isPaused = false
     private var lastSettings: AppSettings?
 
     static let shared = HotKeyCenter()
 
     /// 問題（予約キー・合成キーとの衝突・重複・危険な URL など）のある割り当ては登録しない（ShortcutValidator.isRunnable）。
-    func register(_ settings: AppSettings) {
+    func register(_ settings: AppSettings, snippetIDs: Set<UUID>? = nil) {
         lastSettings = settings
-        guard !isSuspended else { return } // 録音中は登録しない（録音が終わったら resume で登録する）
+        if let snippetIDs { lastSnippetIDs = snippetIDs }
+        guard !isSuspended, !isPaused else { return } // 録音中・一時停止中は登録しない（終わったら登録し直す）
         installHandlerIfNeeded()
         unregisterAll()
         var failed = Set<UUID>()
         var seen = Set<KeyCombo>()
-        for (i, b) in settings.bindings.enumerated() where ShortcutValidator.isRunnable(b, in: settings) && !seen.contains(b.combo) {
+        for b in settings.bindings where ShortcutValidator.isRunnable(b, in: settings, snippetIDs: lastSnippetIDs) && !seen.contains(b.combo) {
             seen.insert(b.combo)
-            let id = UInt32(i + 1)
             var ref: EventHotKeyRef?
+            let id = registry.add(b)
             let hkID = EventHotKeyID(signature: OSType(0x574B_4559), id: id) // 'WKEY'
             let status = RegisterEventHotKey(b.combo.keyCode, b.combo.modifiers, hkID, GetApplicationEventTarget(), 0, &ref)
             if status == noErr, let ref {
                 refs.append(ref)
-                bindings[id] = b
             } else {
+                registry.remove(id)
                 failed.insert(b.id)
             }
         }
         if failedIDs != failed { failedIDs = failed }
+    }
+
+    /// 一時停止する（すべてのホットキーを外し、押し続けているキーを離す）・再開する（最後の設定で登録し直す）。
+    func setPaused(_ paused: Bool) {
+        guard paused != isPaused else { return }
+        isPaused = paused
+        if paused {
+            unregisterAll()
+        } else if !isSuspended, let lastSettings {
+            register(lastSettings)
+        }
     }
 
     /// 設定画面でキーを記録している間は、すべてのホットキーを外す。
@@ -553,18 +669,18 @@ final class HotKeyCenter: ObservableObject {
     func resume() {
         guard isSuspended else { return }
         isSuspended = false
-        if let lastSettings { register(lastSettings) }
+        if !isPaused, let lastSettings { register(lastSettings) }
     }
 
     private func unregisterAll() {
         willUnregister?()
         for r in refs { UnregisterEventHotKey(r) }
         refs.removeAll()
-        bindings.removeAll()
+        registry.removeAll()
     }
 
     fileprivate func fire(id: UInt32, pressed: Bool) {
-        if let b = bindings[id] { onAction?(b, pressed) }
+        if let b = registry.value(for: id) { onAction?(b, pressed) }
     }
 
     private func installHandlerIfNeeded() {
@@ -676,56 +792,11 @@ final class CommandKanaTap {
 
 // MARK: - 小さな通知（トースト）
 
+/// エラー・注意の通知。v0.3 から HUD（ガラスのカプセル・フォーカスを奪わない）で出す。設定の HUD の ON/OFF に関係なく出す。
 @MainActor
 enum Toast {
-    private static var panel: NSPanel?
-    private static var hideWork: DispatchWorkItem?
-
     static func show(_ message: String, symbol: String = "info.circle.fill") {
-        let label = NSTextField(labelWithString: message)
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.textColor = .labelColor
-        let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
-        icon.contentTintColor = .secondaryLabelColor
-        let stack = NSStackView(views: [icon, label])
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
-        let size = stack.fittingSize
-
-        let p = panel ?? {
-            let p = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-            p.level = .popUpMenu
-            p.isOpaque = false
-            p.backgroundColor = .clear
-            p.hasShadow = true
-            p.ignoresMouseEvents = true
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-            panel = p
-            return p
-        }()
-        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        blur.material = .hudWindow
-        blur.blendingMode = .behindWindow
-        blur.state = .active
-        blur.wantsLayer = true
-        blur.layer?.cornerRadius = size.height / 2
-        blur.layer?.masksToBounds = true
-        stack.frame = blur.bounds
-        blur.addSubview(stack)
-        p.contentView = blur
-        if let vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
-            p.setFrame(NSRect(x: vf.midX - size.width / 2, y: vf.minY + 120, width: size.width, height: size.height), display: true)
-        }
-        p.alphaValue = 1
-        p.orderFrontRegardless()
-        hideWork?.cancel()
-        let work = DispatchWorkItem {
-            MainActor.assumeIsolated {
-                NSAnimationContext.runAnimationGroup { $0.duration = 0.25; p.animator().alphaValue = 0 }
-            }
-        }
-        hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: work)
+        HUD.notice(message, symbol: symbol)
     }
 }
 

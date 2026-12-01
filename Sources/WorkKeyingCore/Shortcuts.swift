@@ -36,6 +36,18 @@ public struct KeyCombo: Codable, Hashable, Sendable {
         return s + KeyNames.name(for: keyCode)
     }
 
+    /// キーキャップ表示用に分けたラベル（修飾キーを1つずつ ⌃ ⌥ ⇧ ⌘ の順、最後にキー）。
+    /// 例: ⇧Num1 → ["⇧", "Num 1"]、⌃⌥Space → ["⌃", "⌥", "Space"]、修飾キー単体の Fn → ["fn"]。
+    public var keyCaps: [String] {
+        var caps: [String] = []
+        if modifiers & Self.control != 0 { caps.append("⌃") }
+        if modifiers & Self.option != 0 { caps.append("⌥") }
+        if modifiers & Self.shift != 0 { caps.append("⇧") }
+        if modifiers & Self.cmd != 0 { caps.append("⌘") }
+        caps.append(KeyNames.capLabel(for: keyCode))
+        return caps
+    }
+
     /// 修飾キーなしでも割り当てて安全なキー（ファンクション・ナビゲーション系）か。
     /// テンキーの数字・記号は修飾キーなしでは数字入力を奪うので false（警告だけで、割り当て自体はできる）。
     public var isSafeWithoutModifiers: Bool {
@@ -138,6 +150,21 @@ public enum KeyNames {
     }
 
     public static func isKeypad(_ keyCode: UInt32) -> Bool { keypadKeys.contains(keyCode) }
+
+    /// キーキャップに書く名前。テンキーは「Num 1」のように Num と記号の間を空ける（Enter は「Num Enter」）。
+    public static func capLabel(for keyCode: UInt32) -> String {
+        if keyCode == KeyCode.keypadEnter { return "Num Enter" }
+        let n = name(for: keyCode)
+        if isKeypad(keyCode), n.hasPrefix("Num") { return "Num " + n.dropFirst(3) }
+        return n
+    }
+
+    /// テンキー配列のキーキャップの中に書く短い名前（「1」「Enter」「Clear」）。
+    public static func keypadFaceLabel(for keyCode: UInt32) -> String {
+        if keyCode == KeyCode.keypadEnter { return "Enter" }
+        let n = name(for: keyCode)
+        return n.hasPrefix("Num") ? String(n.dropFirst(3)) : n
+    }
 }
 
 public extension KeyCombo {

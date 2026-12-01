@@ -267,8 +267,9 @@ public extension ShortcutValidator {
         return nil
     }
 
-    /// 割り当て1件ずつの問題（重複・予約・再発火・未設定・危険な URL など）。
-    static func issues(for b: ShortcutBinding, in settings: AppSettings) -> [ShortcutIssue] {
+    /// 割り当て1件ずつの問題（重複・予約・再発火・未設定・危険な URL・削除済みのスニペットなど）。
+    /// snippetIDs を渡すと、スニペットをコピーするルールの参照先があるかも確かめる（無ければ実行しない。v0.3 レビュー 軽微9）。
+    static func issues(for b: ShortcutBinding, in settings: AppSettings, snippetIDs: Set<UUID>? = nil) -> [ShortcutIssue] {
         var out: [ShortcutIssue] = []
         if isReserved(b.combo) {
             out.append(.init(.error, "⌘V は手動の貼り付け用に予約されているため使えません"))
@@ -305,6 +306,10 @@ public extension ShortcutValidator {
             if id.isEmpty && name.trimmingCharacters(in: .whitespaces).isEmpty && path.isEmpty {
                 out.append(.init(.error, "アプリを選ぶか、Bundle ID / アプリ名を入力してください"))
             }
+        case .expandSnippet(let id):
+            if let snippetIDs, !snippetIDs.contains(id) {
+                out.append(.init(.error, "対象のスニペットが削除されているため実行しません（別のスニペットを選んでください）"))
+            }
         default: break
         }
         return out
@@ -331,8 +336,8 @@ public extension ShortcutValidator {
     }
 
     /// 実行してよい（error の無い）割り当てか。
-    static func isRunnable(_ b: ShortcutBinding, in settings: AppSettings) -> Bool {
-        b.enabled && !issues(for: b, in: settings).contains { $0.level == .error }
+    static func isRunnable(_ b: ShortcutBinding, in settings: AppSettings, snippetIDs: Set<UUID>? = nil) -> Bool {
+        b.enabled && !issues(for: b, in: settings, snippetIDs: snippetIDs).contains { $0.level == .error }
     }
 }
 

@@ -18,8 +18,9 @@ public enum DictationTrigger: Codable, Hashable, Sendable {
 public struct AppSettings: Codable, Equatable, Sendable {
     /// 保存する件数の範囲（設定画面のステッパーと同じ）
     public static let historyLimitRange = 50...2000
-    /// 設定ファイルの形式。v0.1 のファイルには無く、1 として扱う。v0.2 で 2（自由ショートカット）。
-    public static let currentVersion = 2
+    /// 設定ファイルの形式。v0.1 のファイルには無く、1 として扱う。v0.2 で 2（自由ショートカット）、
+    /// v0.3 で 3（オンボーディングの完了・HUD の表示）。
+    public static let currentVersion = 3
 
     public var version: Int
 
@@ -32,6 +33,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var saveImages: Bool
     /// 「URL を開く」で許可した独自スキームと、確認したときに開くアプリ（http / https 以外）。v0.2 で追加
     public var urlSchemeApprovals: [URLSchemeApproval]
+    /// 初回の3ステップのオンボーディングを終えた（スキップを含む）。v0.3 で追加。
+    /// 新規インストールは false。v0.2 以前の設定ファイル（既に使っている人）には無く、true として読む。
+    public var onboardingCompleted: Bool
+    /// コピー・ショートカットの発動時に、画面下部へ小さな HUD を出す（v0.3 で追加。既定 ON）。
+    /// エラーの通知はこの設定に関係なく出す。
+    public var showsHUD: Bool
 
     public init(
         bindings: [ShortcutBinding] = ShortcutBinding.defaultPreset(),
@@ -49,6 +56,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.dictationTrigger = dictationTrigger
         self.saveImages = saveImages
         self.urlSchemeApprovals = []
+        self.onboardingCompleted = false
+        self.showsHUD = true
     }
 
     /// 古いバージョンの設定ファイルに無い項目は既定値で補う。
@@ -66,6 +75,43 @@ public struct AppSettings: Codable, Equatable, Sendable {
         dictationTrigger = try c.decodeIfPresent(DictationTrigger.self, forKey: .dictationTrigger) ?? d.dictationTrigger
         saveImages = try c.decodeIfPresent(Bool.self, forKey: .saveImages) ?? d.saveImages
         urlSchemeApprovals = try c.decodeIfPresent([URLSchemeApproval].self, forKey: .urlSchemeApprovals) ?? []
+        onboardingCompleted = try c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? true
+        showsHUD = try c.decodeIfPresent(Bool.self, forKey: .showsHUD) ?? d.showsHUD
+    }
+}
+
+// MARK: - オンボーディングのテンプレート
+
+/// 初回のオンボーディング（ステップ2）で選ぶ割り当てのテンプレート。
+public enum OnboardingTemplate: String, CaseIterable, Identifiable, Sendable {
+    /// ⌥Space でパネルを開く（初期設定のまま）
+    case standard
+    /// 外付けテンキー（⇧ + テンキー）と Aqua Voice
+    case numpadAquaVoice
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .standard: return "標準"
+        case .numpadAquaVoice: return "外付けテンキー＋Aqua Voice"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .standard: return "⌥Space でクリップボード履歴パネルを開きます。ほかの割り当ては後からいつでも追加できます。"
+        case .numpadAquaVoice: return "⇧Num0 = パネル、⇧Num1 = Aqua Voice（Fn 押しっぱなし）、⇧Num2 = Chrome、⇧Num3 = 範囲スクショ、⇧Num+ = ⌘⇧4 を送る"
+        }
+    }
+
+    /// テンプレートを割り当てに足す（同じキーが既にあるものは足さない）。足した件数を返す。
+    @discardableResult
+    public func apply(to bindings: inout [ShortcutBinding]) -> Int {
+        switch self {
+        case .standard: return ShortcutTemplate.append(ShortcutBinding.defaultPreset(), to: &bindings)
+        case .numpadAquaVoice: return ShortcutTemplate.append(ShortcutBinding.numpadPreset(), to: &bindings)
+        }
     }
 }
 

@@ -158,9 +158,12 @@ public enum PasteboardReader {
     /// 4. 同じハンドルから本文・画像を読む（ファイルのコピーは本文とアイコン画像を読まない。
     ///    例外: テキストを持たず PNG 本体を持つ項目は画像として読む。下の分岐のコメント参照）
     /// 5. 最後に世代が g のままか確認。変わっていたら nil（何も使わない）
+    ///
+    /// expecting を渡したときは、世代がその値のときだけ読む（違えば何も読まずに nil）。
     public static func read(_ pb: PasteboardAccess, hints: SourceHints, excluded: Set<String>, request: ReadRequest,
-                            ledger: ProtectionLedger? = nil) -> PasteboardRead? {
+                            ledger: ProtectionLedger? = nil, expecting: Int? = nil) -> PasteboardRead? {
         let gen = pb.changeCount
+        if let expecting, gen != expecting { return nil }
         let items = pb.currentItems()
         guard pb.changeCount == gen else { return nil }
         if let reason = ledger?.reason(for: gen) {
@@ -236,6 +239,30 @@ public enum ClipboardJudgement {
     @discardableResult
     public static func prime(_ pb: PasteboardAccess, hints: SourceHints, excluded: Set<String>, ledger: ProtectionLedger) -> PasteboardRead.Status? {
         PasteboardReader.readStable(pb, hints: hints, excluded: excluded, request: ReadRequest(text: false, image: false), ledger: ledger)?.status
+    }
+
+    /// 一時停止中の監視。履歴には入れず本文も読まないが、新しい世代の機密判定だけは、普段の監視と同じ時点の
+    /// 出所の手掛かり（その時点の前面アプリ＋直前の前面アプリ）で記録する（v0.3 レビュー 重大1）。
+    /// 停止中に除外アプリからコピーした内容も、再開後・停止中のパネルのプレビューやスニペットで機密のまま扱われる。
+    /// 判定できた世代を返す（変化が無い・読み取り中に変わったときは lastChangeCount のまま。次の監視で取り直す）。
+    public static func observeWhilePaused(_ pb: PasteboardAccess, lastChangeCount: Int, hints: SourceHints, excluded: Set<String>,
+                                          ledger: ProtectionLedger) -> Int {
+        guard pb.changeCount != lastChangeCount else { return lastChangeCount }
+        guard let r = PasteboardReader.read(pb, hints: hints, excluded: excluded, request: ReadRequest(text: false, image: false),
+                                            ledger: ledger) else { return lastChangeCount }
+        return r.changeCount
+    }
+
+    /// 監視を止めていた間（`{{clipboard}}` の本文をメインスレッド以外で読んでいた間）に世代が変わっていたら、
+    /// 今の世代を機密として記録する（v0.3 第3回レビュー 中3）。その間のコピーは、コピーした時点の出所の手掛かり
+    /// （前面アプリ）で判定できなかったので、時間が経った後の手掛かりで許可にせず、履歴にも入れない。
+    /// 記録したら true。世代が since のままなら何もしない。
+    @discardableResult
+    public static func protectUnobserved(_ pb: PasteboardAccess, since changeCount: Int, ledger: ProtectionLedger) -> Bool {
+        let now = pb.changeCount
+        guard now != changeCount else { return false }
+        ledger.markProtected(now, reason: "unobserved")
+        return true
     }
 }
 
@@ -332,11 +359,23 @@ public enum ClipboardPreview {
         }
     }
 
+    /// パネルのプレビュー用の状態。本文は読まず、機密かどうか（型・出所の印・手掛かり・共有の判定）だけを見る
+    /// （大きなクリップボードや遅い提供元でパネルを待たせないため。v0.3 第2回レビュー 中2）。
+    /// 機密なら .protected、そうでなければ .empty（プレビューでは {{clipboard}} を「（クリップボード）」と表示する）。
+    public static func metadataState(_ pb: PasteboardAccess, hints: SourceHints, excluded: Set<String>,
+                                     ledger: ProtectionLedger? = nil) -> ClipboardTextState {
+        guard let r = PasteboardReader.readStable(pb, hints: hints, excluded: excluded, request: ReadRequest(text: false), ledger: ledger) else {
+            return .unstable
+        }
+        if case .protected = r.status { return .protected }
+        return .empty
+    }
+
     /// パネルのプレビュー用。機密なら本文を出さない。
     public static func snippet(_ snippet: Snippet, state: ClipboardTextState, now: Date = Date()) -> String {
         switch state {
-        case .text(let s): return SnippetExpander.expand(snippet.body, clipboard: s, now: now)
-        case .empty, .unstable: return SnippetExpander.expand(snippet.body, clipboard: "（クリップボード）", now: now)
+        case .text(let s): return SnippetExpander.preview(snippet.body, clipboard: s, now: now)
+        case .empty, .unstable: return SnippetExpander.preview(snippet.body, clipboard: "（クリップボード）", now: now)
         case .protected: return "クリップボードの内容が機密扱いのため、プレビューしません（コピーも中止されます）。"
         }
     }
@@ -363,6 +402,36 @@ public enum CopyPrepareOutcome: Equatable, Sendable {
     case blocked(reason: String)
 }
 
+/// `{{clipboard}}` の本文を読む前の判定（ClipboardCopier.clipboardGate）。
+public enum ClipboardBodyGate: Equatable, Sendable {
+    case blocked(reason: String)
+    /// 機密でない。この世代の本文を読んでよい
+    case open(changeCount: Int)
+}
+
+/// `{{clipboard}}` 用に読んだ本文（ClipboardCopier.fetchClipboardText）。
+public enum ClipboardTextFetch: Equatable, Sendable {
+    /// 読んだ本文と、その世代。テキストでない（画像・空・ファイルのコピー）ときは nil
+    case text(String?, changeCount: Int)
+    /// 判定した世代から変わっていた・読んでいる間に変わった（何も読まない・使わない）
+    case changed
+    /// 読む時点の型・出所の印で機密と分かった（本文は読んでいない）
+    case protected
+    /// 上限より大きい（本文は渡さない）
+    case tooLarge
+
+    /// 本文を使えないときの、利用者向けの理由。
+    var blockedReason: String? {
+        switch self {
+        case .text: return nil
+        case .changed: return ClipboardCopier.changedReason
+        case .protected: return ClipboardCopier.protectedReason
+        case .tooLarge:
+            return "クリップボードの内容が大きすぎる（\(SnippetExpander.maxOutputBytes / 1024 / 1024) MB 超）ため、コピーしませんでした"
+        }
+    }
+}
+
 public enum CopyOutcome: Equatable, Sendable {
     case copied(changeCount: Int)
     /// 準備（画像の読み込みなど）の間に新しいコピーがあった。上書きしない。
@@ -380,6 +449,11 @@ public enum CopyOutcome: Equatable, Sendable {
 ///
 /// - スニペットは、除外判定と `{{clipboard}}` の本文を同じ世代・同じ出所の手掛かり・共有の機密判定で読む。
 ///   機密クリップボードではスニペット全般（定型文を含む）を中止し、原本を読まず上書きもしない。
+/// - `{{clipboard}}` の本文は3段階で扱う（v0.3 第3回レビュー 中3。本文の取得を呼び出し元＝UI のスレッドから切り離す）:
+///   1. `clipboardGate`（メインスレッド）: 本文を読まず、今の世代 g が機密でないことだけを確かめる
+///   2. `fetchClipboardText`（メインスレッド以外）: 世代が g のままのときだけ、g の本文を読む。上限を超える本文は渡さない
+///   3. `prepare(…, fetched:)`（メインスレッド）: 今の世代をもう一度判定し、取得した世代と同じときだけ展開する
+///   `prepare` に fetched を渡さなければ、同じ3段階をその場で続けて行う（テスト・単純な呼び出し用。アプリは使わない）。
 /// - 書き込み直前に基準の世代のままか確かめ、待っている間の新しいコピーは上書きしない。
 /// - 書き込み後に世代が変わっていたら（直後の別のコピー）、そちらを残す。
 public final class ClipboardCopier {
@@ -387,29 +461,76 @@ public final class ClipboardCopier {
 
     public init(pasteboard: PasteboardAccess) { pb = pasteboard }
 
+    static let changedReason = "クリップボードが変化中のため中止しました"
+    static let protectedReason = "クリップボードの内容が機密扱いのため、スニペットを中止しました"
+
+    /// スニペットの準備 1/3（メインスレッド）。本文は読まず、型・出所の印・手掛かり・共有の判定で、今の世代が機密で
+    /// ないことだけを確かめる。機密でなければ、その世代を返す。
+    public func clipboardGate(hints: SourceHints, excluded: Set<String>, ledger: ProtectionLedger? = nil) -> ClipboardBodyGate {
+        guard let r = PasteboardReader.readStable(pb, hints: hints, excluded: excluded, request: ReadRequest(text: false), ledger: ledger) else {
+            return .blocked(reason: Self.changedReason)
+        }
+        if case .protected = r.status { return .blocked(reason: Self.protectedReason) }
+        return .open(changeCount: r.changeCount)
+    }
+
+    /// スニペットの準備 2/3。`clipboardGate` が返した世代の本文だけを読む。メインスレッド以外から呼べる
+    /// （共有の判定 ledger には触れない。pb は、呼んでいる間ほかのスレッドから使わないこと）。
+    ///
+    /// 世代が gen のときだけ読み、型・出所の印による機密判定を本文より先にもう一度行う（PasteboardReader.read と同じ手順）。
+    /// maxBytes を超える本文は返さない（展開の入力の上限）。
+    public static func fetchClipboardText(_ pb: PasteboardAccess, changeCount gen: Int, excluded: Set<String>,
+                                          maxBytes: Int = SnippetExpander.maxOutputBytes) -> ClipboardTextFetch {
+        guard let r = PasteboardReader.read(pb, hints: SourceHints(frontmost: nil), excluded: excluded,
+                                            request: ReadRequest(text: true), expecting: gen) else { return .changed }
+        if case .protected = r.status { return .protected }
+        // テキストでない（画像・空）クリップボードの {{clipboard}} は空文字（r.text は nil）
+        if let t = r.text, t.utf8.count > maxBytes { return .tooLarge }
+        return .text(r.text, changeCount: gen)
+    }
+
     /// - Parameter baselineChangeCount: 履歴の項目を選んだ時点の世代（画像の読み込みを待つ間の新しいコピーを守る）。
+    /// - Parameter transform: スニペットを展開した後の変換（前後の空白を除くなど）。履歴の項目は呼び出し側で変換済み。
+    /// - Parameter fetched: `{{clipboard}}` を使うスニペットで、`clipboardGate` の後に `fetchClipboardText` で読んだ本文
+    ///   （スニペットの準備 3/3）。渡されたときは、ここでは本文を読まない。
     public func prepare(
         _ content: CopyContent,
         baselineChangeCount: Int? = nil,
         hints: SourceHints,
         excluded: Set<String>,
         ledger: ProtectionLedger? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        transform: TextTransform = .none,
+        fetched: ClipboardTextFetch? = nil
     ) -> CopyPrepareOutcome {
         switch content {
         case .item(let reps):
             // 履歴のコピーは今のクリップボードを読まない（置き換えるだけ）
             return .ready(PreparedCopy(representations: reps, sourceChangeCount: baselineChangeCount ?? pb.changeCount))
         case .snippet(let snippet):
-            guard let r = PasteboardReader.readStable(pb, hints: hints, excluded: excluded,
-                                                      request: ReadRequest(text: true), ledger: ledger) else {
-                return .blocked(reason: "クリップボードが変化中のため中止しました")
+            // 取得の時点で使えないと分かっている（変わった・機密・大きすぎる）
+            if snippet.usesClipboard, let reason = fetched?.blockedReason { return .blocked(reason: reason) }
+            // 機密の判定は、本文を読む前・使う前に行う。{{clipboard}} を使わないスニペットは、この判定だけで本文を読まない
+            // （v0.3 第2回レビュー 中2）
+            let gen: Int
+            switch clipboardGate(hints: hints, excluded: excluded, ledger: ledger) {
+            case .blocked(let reason): return .blocked(reason: reason)
+            case .open(let g): gen = g
             }
-            if case .protected = r.status {
-                return .blocked(reason: "クリップボードの内容が機密扱いのため、スニペットを中止しました")
+            var clipboard: String?
+            if snippet.usesClipboard {
+                let body = fetched ?? Self.fetchClipboardText(pb, changeCount: gen, excluded: excluded)
+                // いま判定した世代の本文だけを使う（取得した後に別のコピーがあれば使わない）
+                guard case .text(let text, gen) = body else { return .blocked(reason: body.blockedReason ?? Self.changedReason) }
+                clipboard = text
             }
-            let text = SnippetExpander.expand(snippet.body, clipboard: r.text, now: now)
-            return .ready(PreparedCopy(representations: [PasteboardType.utf8Text: Data(text.utf8)], sourceChangeCount: r.changeCount))
+            // 展開後の大きさに上限を設ける（{{clipboard}} を何度も使うと桁違いに大きくなるため）。超えるならコピーしない
+            guard let expanded = SnippetExpander.expand(snippet.body, clipboard: clipboard, now: now, maxBytes: SnippetExpander.maxOutputBytes) else {
+                return .blocked(reason: "展開すると大きすぎる（\(SnippetExpander.maxOutputBytes / 1024 / 1024) MB 超）ため、コピーしませんでした")
+            }
+            let text = transform.apply(expanded)
+            guard !text.isEmpty else { return .blocked(reason: "展開した結果が空のため、コピーしませんでした") }
+            return .ready(PreparedCopy(representations: [PasteboardType.utf8Text: Data(text.utf8)], sourceChangeCount: gen))
         }
     }
 

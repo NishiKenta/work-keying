@@ -93,7 +93,7 @@ struct NumpadMapView: View {
                 ForEach(assigned) { slot in
                     HStack(spacing: 8) {
                         KeyCaps(combo: slot.combo, size: 10)
-                        Text(slot.primary?.action.label(snippets: model.snippets) ?? "")
+                        Text(slot.primary?.action.label(snippets: model.snippets, folders: model.settings.snippetFolders) ?? "")
                             .font(.system(size: 11.5)).lineLimit(1).truncationMode(.tail)
                     }
                 }

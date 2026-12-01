@@ -259,6 +259,55 @@ final class AppModel: ObservableObject {
     private func saveSettings() { if settingsWritable, !importUnresolved { record(DataPaths.settingsName, store.saveSettings(settings)) } }
     private func saveSnippets() { if snippetsWritable, !importUnresolved { record(DataPaths.snippetsName, store.saveSnippets(snippets)) } }
 
+    // MARK: スニペットフォルダ（v0.5）
+
+    /// フォルダを作る（上限に達していれば nil）。
+    @discardableResult
+    func addSnippetFolder(_ title: String) -> SnippetFolder? {
+        var folders = settings.snippetFolders
+        guard let f = SnippetLibrary.addFolder(title, to: &folders) else { return nil }
+        settings.snippetFolders = folders
+        return f
+    }
+
+    func renameSnippetFolder(_ id: UUID, to title: String) {
+        var folders = settings.snippetFolders
+        if SnippetLibrary.renameFolder(id, to: title, in: &folders) { settings.snippetFolders = folders }
+    }
+
+    func moveSnippetFolder(_ id: UUID, by d: Int) {
+        var folders = settings.snippetFolders
+        SnippetLibrary.moveFolder(id, by: d, in: &folders)
+        settings.snippetFolders = folders
+    }
+
+    /// フォルダを消す。中のスニペットは deletingSnippets なら一緒に消し、そうでなければ未分類に移す。
+    func deleteSnippetFolder(_ id: UUID, deletingSnippets: Bool) {
+        var folders = settings.snippetFolders
+        var sn = snippets
+        SnippetLibrary.deleteFolder(id, folders: &folders, snippets: &sn, deletingSnippets: deletingSnippets)
+        snippets = sn
+        settings.snippetFolders = folders
+    }
+
+    /// 履歴の項目をフォルダのスニペットとして保存する（⌘S）。
+    func promoteToSnippet(_ item: ClipboardItem, folder: UUID?) -> SnippetLibrary.PromoteResult {
+        var sn = snippets
+        let r = SnippetLibrary.promote(item, to: folder, snippets: &sn)
+        if case .added = r { snippets = sn }
+        return r
+    }
+
+    /// フォルダとスニペットを JSON にする（スニペットの書き出し）。
+    func exportSnippetsData() throws -> Data {
+        try SnippetTransfer.export(folders: settings.snippetFolders, snippets: snippets, appVersion: appVersion)
+    }
+
+    /// スニペットの取り込み（今のスニペットに追加する）。設定の取り込みと同じ確定の仕組み（複製・取り込み中の記録）で反映する。
+    func applySnippetImport(_ plan: SnippetTransfer.Plan) -> Result<[String], ImportFailure> {
+        applyImport(SnippetTransfer.importPlan(plan, currentBindings: settings.bindings))
+    }
+
     func resetShortcutsToPreset() {
         settings.bindings = ShortcutBinding.defaultPreset()
     }

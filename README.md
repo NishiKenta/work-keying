@@ -1,10 +1,32 @@
 # Work Keying
 
-メニューバーに常駐する macOS 用の効率化アプリ。クリップボード履歴・スニペット・自由に組めるグローバルショートカット（外付けテンキー・音声入力アプリ対応）をひとつにまとめています。v0.4 で、アプリのループ切替（画面上側中央のアイコン HUD）・押している間のカーソル加速 / 減速・他アプリとのショートカット被り対策（ダブルタップ / 長押し・アプリ別の有効範囲・一時素通し）・音声入力の汎用化（Typeless / Aqua Voice / Superwhisper / macOS 標準 / 任意のアプリ）を追加しました。Swift + SwiftUI + AppKit 製で、Electron / WebView は使っていません。macOS 26 以降では Apple 純正の Liquid Glass で表示します（macOS 15 以前はすりガラスの互換表示）。
+メニューバーに常駐する macOS 用の効率化アプリ。クリップボード履歴・スニペット・自由に組めるグローバルショートカット（外付けテンキー・音声入力アプリ対応）をひとつにまとめています。v0.4 で、アプリのループ切替（画面上側中央のアイコン HUD）・押している間のカーソル加速 / 減速・他アプリとのショートカット被り対策（ダブルタップ / 長押し・アプリ別の有効範囲・一時素通し）・音声入力の汎用化（Typeless / Aqua Voice / Superwhisper / macOS 標準 / 任意のアプリ）を追加しました。v0.5 で、Clipy 風のスニペットフォルダ（パネルのタブ・フォルダ直結ショートカット・JSON / Clipy XML の入出力）、仮想キー（F13〜F20）と相手アプリへの学習送信、最大 3 キーの連続送出を追加し、MacBook 実機のカーソル加速・パネル外クリックで閉じる動作を修正しました。Swift + SwiftUI + AppKit 製で、Electron / WebView は使っていません。macOS 26 以降では Apple 純正の Liquid Glass で表示します（macOS 15 以前はすりガラスの互換表示）。
 
 ![パネル](docs/screenshots/panel.png)
 
 > **English summary** — Work Keying is a menu-bar utility for macOS 14+ that combines a Spotlight-style clipboard history, text snippets, and fully customizable global shortcuts. v0.3 adds a Liquid Glass UI on macOS 26+ (with a material fallback on older systems), an Arc-style command bar with type filters (All / Text / Images / Pinned / Snippets), `⌘1–9` instant copy and `⇧↩` plain-text copy, snippets with tags and variables (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`), a visual numeric-keypad keymap, JSON export/import of rules and snippets (validated; `⌘V` rules are dropped and custom URL schemes are never auto-approved), a focus-safe glass HUD, and a 3-step onboarding. v0.4 adds an app-cycling action (press one shortcut to bring 2–8 apps to the front in turn, with a Liquid Glass icon HUD at the top center of the screen that springs the highlight to the current app and marks the next one), a hold-to-change cursor speed modifier (e.g. hold Right Option for 2× or Right Shift for 0.4×; it never touches the system tracking speed — only mouse-move deltas are scaled while the key is held, clamped to the displays), conflict avoidance with other apps (double-tap / long-press triggers that pass a single press through to the frontmost app, per-app enable/exclude lists that unregister the hotkey while an excluded app is frontmost, gentle hints for keys commonly used by macOS or apps such as Claude Desktop or Raycast, clear messages when macOS refuses a hotkey, and a 5-minute pass-through from the menu bar), and a generic voice-input action for Typeless, Aqua Voice, Superwhisper, macOS Dictation or any app. Shortcuts can be triggered by any key combination including external numeric keypad keys (shown as `⇧Num1`, distinct from `⇧1`) and can open the clipboard panel, invoke a voice-input app such as Aqua Voice (send Fn / any key, tap or hold-to-talk, or bring the app to front), launch or focus an app, open a URL (dangerous schemes such as `file:` and `javascript:` are blocked), or send a key combination (`⌘V` is reserved and never sent). Apple Silicon (arm64) only. Builds are ad-hoc signed, not notarized — see “初回起動” below for how to open it the first time (right-click → Open, or `xattr -cr`). MIT License.
+
+## v0.5 の新機能・修正
+
+| 機能 | 内容 |
+|---|---|
+| **選んだら即ペースト**（Instant Paste） | パネルで履歴・スニペットを `↩`・`⌘1〜9`・ダブルクリック（ホバーの貼り付けボタン）で選ぶと、コピーしてパネルを閉じ、元のアプリへ `⌘V` まで 1 アクションで貼り付ける（既定 ON。設定 › 一般 › パネル で OFF にできる）。`⌥↩`・`⌥` ダブルクリック・`⌥⌘1〜9`・右クリックの「コピーのみ」は貼り付けずにコピーだけ。フォルダ直開きショートカット → `⌘1〜9` で最短 2 アクション。パネルを開く直前の前面のアプリ（PID・Bundle ID）を記録し、閉じた後にキー入力がそのアプリへ戻り、書き込んだクリップボードが変わっていないことを確かめてから送る。別のアプリへ切り替えた・アプリが終了した・Work Keying が前面のまま・アクセシビリティ未許可・一時停止 / 素通し中のときは送らずにコピーだけにして知らせる。`⌘V` はキー送出のルールでは引き続き送れず、パネルの専用経路だけが送る（合成の印付きで、自分のタップでは取り込まない）。貼り付けたスニペットは履歴に積まない |
+| **スニペットフォルダ**（Clipy 風） | 設定 › スニペット でフォルダを作成・名前変更・並び替え・削除（中身は未分類へ移すか一緒に削除）。初期は「定型文」「プロンプト」の 2 つ。パネル上部のタブが **すべて / 履歴 / ピン留め / 各フォルダ（/ 未分類）** になり、`⇥`・`⇧⇥`・`←→`（検索欄が空のとき）・`⌃1〜9` でキーボードだけで切り替え（`⌘1〜9` は即貼り付け） |
+| **履歴 → スニペットへ昇格** | 履歴の項目で `⌘S`（またはホバーのボタン・右クリック › スニペットに保存）を押し、保存先のフォルダを `↑↓`・`1〜9`・`↩` で選ぶ。その場で新しいフォルダも作れる。同じフォルダに同じ本文があれば重複させない |
+| **フォルダを直接開くショートカット** | ルールの操作「スニペットフォルダを開く」で、指定したフォルダのタブでパネルを開く |
+| **JSON / Clipy の入出力** | 設定 › スニペット › フォルダ ▾ から、フォルダとスニペットを JSON に書き出し（0600）・読み込み。Clipy の `snippets.xml` も読み込める（DOCTYPE / ENTITY を含む XML は読まない＝XXE・エンティティ膨張を防止）。読み込みは追加のみで、同じ名前のフォルダへ入れ、同じ内容は足さない |
+| **仮想キー（F13〜F20）と学習送信** | 送るキーを「選ぶ」から、キーボードに無い F13〜F20 と修飾キーの組み合わせ（例: `⌃⌥F19`）で直接選べる。「3 秒後に送信」を押してから Typeless / Aqua Voice の登録欄をクリックすると、その仮想キーを 1 回送って覚えさせられる（待っている間と送った直後は Work Keying のショートカットを止めるので、設定中に音声入力が始まらない） |
+| **最大 3 キーの送出** | 「ショートカットを送る」と音声入力のトグルで「＋ キーを追加（最大 3 つ）」。1 つ目 → 2 つ目 → 3 つ目を 120 ms ずつ空けて送る（並べ替え・削除可）。各キーは `⌘⇧4`・`⌃⌥F19` のような同時押し。1 つだけなら v0.4 と同じ形で保存 |
+| **カーソル加速の修正** | MacBook 実機で効かなかった原因（ワープ後の入力抑制・位置の一致判定・左右ビットの無い修飾キー）を修正。設定 › カーソル速度 に「テスト（今の認識状態）」を追加（押しているキー・認識状態・倍率を掛けた移動の回数をその場で表示。JIS 配列には右⌥ が無いことも案内） |
+| **パネル外クリックで閉じる** | デスクトップ・ほかのアプリ・Work Keying の設定画面のクリック（左・右・その他のボタン）、⌘Tab などでほかのアプリへ移ったときに閉じる。パネル内・右クリックメニュー・プルダウンでは閉じない |
+
+![フォルダのタブ](docs/screenshots/panel-folder-tab.png)
+
+![⌘S でスニペットに保存](docs/screenshots/panel-save-to-folder.png)
+
+![3 つのキーを順に送る](docs/screenshots/settings-shortcut-keys.png)
+
+![相手のアプリに仮想キーを覚えさせる](docs/screenshots/settings-shortcut-teach.png)
 
 ## v0.4 の新機能
 
@@ -29,7 +51,7 @@
 |---|---|
 | **Liquid Glass**（v0.3） | macOS 26 以降は Apple 純正の Liquid Glass（`glassEffect`・`GlassEffectContainer`・`glassEffectID` のモーフィング）。macOS 15 以前は多層マテリアル＋1px の光沢の縁＋控えめな影に自動で切り替え。ライト / ダークの両方に対応 |
 | コマンドバー風パネル | 既定は `⌥Space`（初期設定の割り当てはこの1件だけ）。大きな角丸のガラスに検索欄と**ピル型の種別切り替え（すべて / テキスト / 画像 / ピン / スニペット）**。各行にコピー元アプリのアイコン・相対時刻（「2分前」）・種別と文字数・画像のサイズ、上位9件に `⌘1〜⌘9` のバッジ。ホバーでコピー・書式なしコピー・ピン・削除のボタンが出る |
-| キー操作 | `↑↓` 選択、`↩` コピーして閉じる（貼り付けは貼り付け先で `⌘V`）、**`⌘1〜⌘9` で上位1〜9件を即コピー**、**`⇧↩` 書式なし（プレーンテキスト）**、`⌥↩` 前後の空白を除いてコピー（右クリックメニューからも）、`⇥` / `⇧⇥` で種別の切り替え、`⌘P` ピン、`⌘⌫` 削除、`⌘,` 設定。パネルの表示中は、同じキーのグローバルショートカットよりパネルの操作を優先する |
+| キー操作 | `↑↓` 選択、`↩` 貼り付けて閉じる（v0.5。自動ペーストを OFF にするとコピーだけ）、`⌥↩` コピーのみ、**`⌘1〜⌘9` で上位1〜9件を即貼り付け**（`⌥⌘1〜9` はコピーのみ）、**`⇧↩` 書式なし（プレーンテキスト）**、`⌃↩` 前後の空白を除く（v0.4 までの `⌥↩` から移動。右クリックメニューからも）、`⇥` / `⇧⇥` で種別の切り替え、`⌘P` ピン、`⌘⌫` 削除、`⌘,` 設定。パネルの表示中は、同じキーのグローバルショートカットよりパネルの操作を優先する |
 | クリップボード履歴 | テキスト・URL・画像（サムネイル）。ピン留めは上限で消えない。既定 300 件（50〜2000 件） |
 | 機密コピーの除外 | `org.nspasteboard.ConcealedType` / `TransientType` / `AutoGeneratedType` や 1Password の型が付いたコピーは保存しない。除外アプリ（パスワード管理アプリなど）からのコピーも保存しない |
 | **スニペット**（v0.3 で拡張） | タイトル・本文・キーワード・**タグ**。登録・編集・削除・並び替え。変数 `{{date}}`（YYYY-MM-DD）・`{{time}}`（HH:mm）・`{{datetime}}`（YYYY-MM-DD HH:mm）・`{{clipboard}}`（今のクリップボードのテキスト。画像や空のときは空文字）。パネルの検索・「スニペット」ピルからコピー、ショートカットの「スニペットをコピー」でテンキー1発コピー |
@@ -41,7 +63,7 @@
 | メニューバー | SF Symbols のモノクロのアイコンで 通常 / 一時停止 / 素通し中 / 録音中（音声入力のキーを押し続けている間）を表示。メニューの「一時停止」でショートカットとクリップボードの取り込みを止める（再起動で解除。停止中も、コピーの機密判定だけは本文を読まずに続ける）。「ショートカットを 5 分間素通し」はショートカットだけを止め、キーを前面のアプリへそのまま届ける（5 分で自動的に戻る） |
 | ⌘ 空打ちで英数/かな | 設定 › 一般 で ON（既定 OFF） |
 
-自動ペースト（`⌘V` の送出）はしません。`⌘V` は手動の貼り付け用に予約していて、トリガーにも送出キーにも使えません。
+`⌘V` は手動の貼り付けとパネルの「選んだら即ペースト」用に予約していて、トリガーにも送出キーにも使えません（v0.5 の自動ペーストはパネルで選んだときだけ、専用の経路で送ります）。
 
 ### ショートカットで割り当てられる操作
 
@@ -227,7 +249,7 @@ Apple Silicon の Mac と Command Line Tools（Swift 6）だけでビルドで�
 
 ## 構成
 
-- `Sources/WorkKeyingCore` — UI 非依存のロジック（除外判定・履歴・検索・スニペット展開・ショートカット設定と検証・URL の検証・保存・設定の書き出し / 読み込みの検証・テンキーのマップ・パネルのキー操作・アプリの巡回の順番・カーソル速度の計算・ダブルタップ / 長押しの状態機械・アプリ別の有効範囲・被りのヒント）。テスト対象。
+- `Sources/WorkKeyingCore` — UI 非依存のロジック（除外判定・履歴・検索・スニペット展開・ショートカット設定と検証・URL の検証・保存・設定の書き出し / 読み込みの検証・テンキーのマップ・パネルのキー操作・アプリの巡回の順番・カーソル速度の計算・ダブルタップ / 長押しの状態機械・アプリ別の有効範囲・被りのヒント・スニペットフォルダとパネルのタブ・JSON / Clipy XML の読み書き・複数キーの送出・仮想キー・パネルを閉じる判定）。テスト対象。
 - `Sources/WorkKeying` — AppKit / SwiftUI 本体（`NSPanel` + `NSGlassEffectView` / `NSVisualEffectView`、Liquid Glass と互換表示の共通部品 `Glass.swift`、Carbon ホットキー、CGEventTap（⌘ 空打ち・カーソル速度）、巡回の HUD、メニューバー）。
 - Command Line Tools だけの環境では SwiftUI の `@State` マクロのプラグインが無いため、`@StateObject` + `Box` で状態を持っています。
 

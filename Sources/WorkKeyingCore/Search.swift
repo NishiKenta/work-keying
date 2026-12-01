@@ -106,6 +106,11 @@ public enum PanelSearch {
             base = snippets.map(PanelEntry.snippet)
         }
 
+        return ranked(base, query: query, limit: limit)
+    }
+
+    /// 並び（base）を検索語で絞り、点数順に並べる。検索語が空なら base の先頭から limit 件。
+    static func ranked(_ base: [PanelEntry], query: String, limit: Int) -> [PanelEntry] {
         let tokens = normalize(query).split(whereSeparator: { $0 == " " }).map(String.init)
         guard !tokens.isEmpty else { return Array(base.prefix(limit)) }
 

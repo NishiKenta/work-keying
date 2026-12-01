@@ -291,6 +291,7 @@ final class GestureTapState: @unchecked Sendable {
         lock.unlock()
         switch result {
         case .pass: return true
+        case .staleRelease: return false // 取り込みを解いた押下の、遅れて届いた離脱（押下を通していないので止める）
         case .released:
             GestureKeyTap.inputArrived()
             return false

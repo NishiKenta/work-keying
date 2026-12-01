@@ -9,16 +9,19 @@ public struct Snippet: Codable, Identifiable, Equatable, Sendable {
     public var keyword: String
     /// 検索・絞り込み用のタグ（v0.3 で追加。v0.2 の snippets.json には無く、空として読む）。
     public var tags: [String]
+    /// 入っているスニペットフォルダ（v0.5 で追加。nil・削除済みのフォルダは「未分類」。v0.4 までの snippets.json には無い）。
+    public var folderID: UUID?
 
-    public init(id: UUID = UUID(), title: String, body: String, keyword: String = "", tags: [String] = []) {
+    public init(id: UUID = UUID(), title: String, body: String, keyword: String = "", tags: [String] = [], folderID: UUID? = nil) {
         self.id = id
         self.title = title
         self.body = body
         self.keyword = keyword
         self.tags = Snippet.normalizedTags(tags)
+        self.folderID = folderID
     }
 
-    private enum CodingKeys: String, CodingKey { case id, title, body, keyword, tags }
+    private enum CodingKeys: String, CodingKey { case id, title, body, keyword, tags, folderID }
 
     /// v0.2 以前の snippets.json（tags が無い・keyword が無い）もそのまま読む。
     public init(from decoder: Decoder) throws {
@@ -28,6 +31,7 @@ public struct Snippet: Codable, Identifiable, Equatable, Sendable {
         body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
         keyword = try c.decodeIfPresent(String.self, forKey: .keyword) ?? ""
         tags = Snippet.normalizedTags(try c.decodeIfPresent([String].self, forKey: .tags) ?? [])
+        folderID = try c.decodeIfPresent(UUID.self, forKey: .folderID)
     }
 
     /// タグを整える: 前後の空白と先頭の `#` を除き、空・重複（大文字小文字を区別しない）を捨てる。並びは保つ。
@@ -57,26 +61,32 @@ public struct Snippet: Codable, Identifiable, Equatable, Sendable {
             .contains { ns.substring(with: $0.range(at: 1)).lowercased() == "clipboard" }
     }
 
+    /// 新規インストールの見本（v0.5 から「プロンプト」フォルダに入れる）
     public static let defaults: [Snippet] = [
         Snippet(
             title: "日本語に翻訳",
             body: "次の文章を自然な日本語に翻訳してください。\n\n---\n{{clipboard}}\n---",
-            keyword: "yaku"
+            keyword: "yaku", folderID: SnippetFolder.promptsID
         ),
         Snippet(
             title: "要約（3行）",
             body: "次の内容を3行で要約してください。結論を先に書いてください。\n\n{{clipboard}}",
-            keyword: "yoyaku"
+            keyword: "yoyaku", folderID: SnippetFolder.promptsID
         ),
         Snippet(
             title: "コードレビュー依頼",
             body: "次のコードをレビューしてください。バグ・境界条件・読みやすさの順で指摘してください。\n\n```\n{{clipboard}}\n```",
-            keyword: "review"
+            keyword: "review", folderID: SnippetFolder.promptsID
         ),
         Snippet(
             title: "丁寧な返信に整える",
             body: "次の下書きを、社外向けの丁寧で簡潔な日本語に整えてください。\n\n{{clipboard}}",
-            keyword: "teinei"
+            keyword: "teinei", folderID: SnippetFolder.promptsID
+        ),
+        Snippet(
+            title: "お礼",
+            body: "ご連絡ありがとうございます。内容を確認のうえ、改めてご返信いたします。",
+            keyword: "orei", folderID: SnippetFolder.phrasesID
         ),
     ]
 }

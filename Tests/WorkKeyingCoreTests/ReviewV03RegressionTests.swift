@@ -244,7 +244,8 @@ struct V03PanelPriorityTests {
         #expect(PanelKeyCommand.from(combo: combo(0x19, KeyCombo.cmd)) == .quickCopy(9))             // ⌘9
         #expect(PanelKeyCommand.from(combo: combo(KeyCode.keypad3, KeyCombo.cmd)) == .quickCopy(3))  // ⌘Num3
         #expect(PanelKeyCommand.from(combo: combo(0x24, KeyCombo.shift)) == .commit(.plain))         // ⇧↩
-        #expect(PanelKeyCommand.from(combo: combo(KeyCode.keypadEnter, KeyCombo.option)) == .commit(.trimmed))
+        #expect(PanelKeyCommand.from(combo: combo(KeyCode.keypadEnter, KeyCombo.control)) == .commit(.trimmed))
+        #expect(PanelKeyCommand.from(combo: combo(KeyCode.keypadEnter, KeyCombo.option)) == .copyOnly(.none)) // v0.5 ⌥↩ = コピーのみ
         #expect(PanelKeyCommand.from(combo: combo(0x23, KeyCombo.cmd)) == .togglePin)                // ⌘P
         #expect(PanelKeyCommand.from(combo: combo(KeyCode.space, KeyCombo.option)) == nil)           // ⌥Space（パネルを開く）
         #expect(PanelKeyCommand.from(combo: combo(KeyCode.keypad1, KeyCombo.shift)) == nil)          // ⇧Num1

@@ -39,30 +39,59 @@ public struct KeyCaptureState<Value: Sendable>: Sendable {
         case pass
         /// 押下を止めたキーの離脱。止めて、対応する値を返す
         case released(Value)
+        /// 取りこぼしとして取り込みを解いたキーの、遅れて届いた本来の離脱。押下をアプリへ通していないので、離脱も止める
+        /// （v0.5 第2回レビュー 中4: 対になる押下なしの離脱だけが前面のアプリへ届かないように）
+        case staleRelease
     }
 
     private var held: [UInt32: Value] = [:]
+    /// 取り込みを解いた（取りこぼしとみなした・タップが無効化された）キーのうち、本来の離脱をまだ受け取っていないもの。
+    /// 新しく押したキー（取り込み中のキーとは別の状態）と混ぜない
+    private var awaitingRelease: Set<UInt32> = []
 
     public init() {}
 
+    /// 押下を止めているキーが無いか（離脱待ちの古い押下は含めない。タップを止めてよいかの判断に使う）
     public var isEmpty: Bool { held.isEmpty }
+
+    /// 遅れて届く本来の離脱を待っているキー
+    public var staleCodes: Set<UInt32> { awaitingRelease }
 
     public mutating func keyDown(_ code: UInt32, enabled: Bool, match: () -> Value?) -> Down {
         if held[code] != nil { return .swallow }
+        // 離脱を待っていたキーの新しい押下: 古い押下の離脱は取りこぼしたものとみなし、新しい押下として扱う
+        awaitingRelease.remove(code)
         guard enabled, let v = match() else { return .pass }
         held[code] = v
         return .captured(v)
     }
 
     public mutating func keyUp(_ code: UInt32) -> Up {
-        guard let v = held.removeValue(forKey: code) else { return .pass }
-        return .released(v)
+        if let v = held.removeValue(forKey: code) { return .released(v) }
+        if awaitingRelease.remove(code) != nil { return .staleRelease }
+        return .pass
+    }
+
+    /// 押下を止めているキー
+    public var codes: [UInt32] { Array(held.keys) }
+
+    /// 物理的にはもう離されている（離脱を取りこぼした）キーの取り込みを解く。解いた値を返す（v0.5 第1回レビュー 中5）。
+    /// 同じキーの次の押下は新しい押下として扱う（止め続けない）。後から本来の離脱が遅れて届いたら、それは止める
+    /// （押下をアプリへ通していないため。v0.5 第2回レビュー 中4）。
+    @discardableResult
+    public mutating func forget(where released: (UInt32) -> Bool) -> [Value] {
+        let gone = held.keys.filter(released)
+        awaitingRelease.formUnion(gone)
+        return gone.compactMap { held.removeValue(forKey: $0) }
     }
 
     /// すべて離した扱いにする（タップが無効化されて離脱を取りこぼしたとき）。覚えていた値を返す。
+    /// forget と違い、後から届く離脱は止めない（無効化の間の押下はタップを通らずにアプリへ届いているかもしれず、その離脱を
+    /// 止めるとアプリ側でキーが押されたままになる。v0.4 R の判断のまま）。離脱待ちの記録も捨てる。
     public mutating func reset() -> [Value] {
         let v = Array(held.values)
         held.removeAll()
+        awaitingRelease.removeAll()
         return v
     }
 }

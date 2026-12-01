@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Combine
 import SwiftUI
 import WorkKeyingCore
@@ -30,6 +31,13 @@ struct CursorSpeedPane: View {
                 }
             } footer: {
                 Text("安全設計: macOS のトラッキング速度（システム設定）は一切書き換えません。キーを押している間に届いたマウス移動だけ、移動量に倍率を掛けた位置へカーソルを置きます（画面の端・ディスプレイの境目で止めます）。キーを離した瞬間・一時停止・Work Keying の終了で、すぐ通常の速さに戻ります。")
+                    .footnote()
+            }
+
+            Section {
+                CursorSpeedLiveStatus(rules: model.settings.cursorSpeedRules)
+            } header: { Text("テスト（今の認識状態）") } footer: {
+                Text("トリガーのキーを押したままマウス / トラックパッドを動かすと「倍率を掛けた移動」の回数が増えます。増えれば効いています。「押しているキー」に出るのにルールに一致しない場合は、キーを選び直してください（左右を区別します）。")
                     .footnote()
             }
 
@@ -95,6 +103,111 @@ struct CursorSpeedPane: View {
             .background(Capsule().fill(color.opacity(0.15)))
             .foregroundStyle(color)
     }
+}
+
+/// 押しているキーと、Work Keying が認識している状態をその場で表示する（v0.5: 実機で効かないときの切り分け）。
+/// - 押しているキー: この設定画面が受け取った修飾キー・キーの押下（OS がそのキーをどう報告しているか）
+/// - 認識中のキー・倍率を掛けた移動: カーソル速度のイベントタップの状態（0.1 秒ごとに読む）
+struct CursorSpeedLiveStatus: View {
+    let rules: [CursorSpeedRule]
+    @StateObject private var probe = CursorSpeedProbe()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            row("押しているキー", value: probe.heldKeys.isEmpty ? "—（キーを押してみてください）" : probe.heldKeys.map(KeyNames.name(for:)).joined(separator: " + "),
+                ok: probe.heldKeys.contains { code in rules.contains { $0.enabled && $0.keyCode == code } } ? true : nil)
+            if let code = probe.heldKeys.last {
+                let match = rules.first { $0.enabled && $0.keyCode == code }
+                Text(match.map { "\(KeyNames.name(for: code)) はルール \($0.multiplierLabel) のトリガーです" }
+                     ?? (rules.contains { $0.keyCode == code } ? "\(KeyNames.name(for: code)) のルールは OFF です" : "\(KeyNames.name(for: code)) はどのルールのトリガーでもありません"))
+                    .font(.caption).foregroundStyle(match == nil ? Color.orange : Color.secondary)
+            }
+            if let d = probe.diagnostics {
+                row("Work Keying の認識", value: d.pressed.isEmpty ? "待機中" : d.pressed.map(KeyNames.name(for:)).joined(separator: " + ") + " を押している",
+                    ok: d.pressed.isEmpty ? nil : true)
+                row("倍率を掛けた移動", value: "\(d.boostedEvents) 回", ok: d.boostedEvents > 0 ? true : nil)
+            } else {
+                row("イベントタップ", value: rules.contains { $0.enabled && $0.multiplier != 1 } ? "停止中（アクセシビリティの許可・一時停止を確認）" : "ルールが OFF",
+                    ok: false)
+            }
+            if KeyboardLayoutInfo.isJIS {
+                Label("JIS 配列のキーボードです。MacBook の JIS 配列には右⌥ がありません（右側は「かな」と右⌘）。右⇧・右⌘・fn などを選んでください（右⌘ は「⌘ 空打ちで英数/かな」と一緒に使うと、離したときにかなに切り替わります）。",
+                      systemImage: "keyboard")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+        }
+        .onAppear { probe.start() }
+        .onDisappear { probe.stop() }
+    }
+
+    private func row(_ title: String, value: String, ok: Bool?) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: ok == true ? "checkmark.circle.fill" : ok == false ? "exclamationmark.circle.fill" : "circle.dashed")
+                .foregroundStyle(ok == true ? Color.green : ok == false ? Color.orange : Color.secondary)
+            Text(title).frame(width: 130, alignment: .leading)
+            Text(value).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            Spacer()
+        }
+        .font(.system(size: 12.5))
+    }
+}
+
+@MainActor
+final class CursorSpeedProbe: ObservableObject {
+    @Published private(set) var heldKeys: [UInt32] = []
+    @Published private(set) var diagnostics: CursorSpeedEngine.Snapshot?
+    private var monitor: Any?
+    private var timer: Timer?
+
+    func start() {
+        stop()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .keyUp]) { event in
+            MainActor.assumeIsolated { CursorSpeedProbe.current?.observe(event) }
+            return event
+        }
+        Self.current = self
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let p = CursorSpeedProbe.current else { return }
+                let d = CursorSpeedTap.shared.diagnostics
+                if p.diagnostics != d { p.diagnostics = d }
+            }
+        }
+    }
+
+    func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        timer?.invalidate()
+        timer = nil
+        if Self.current === self { Self.current = nil }
+    }
+
+    private static weak var current: CursorSpeedProbe?
+
+    private func observe(_ event: NSEvent) {
+        let code = UInt32(event.keyCode)
+        switch event.type {
+        case .flagsChanged:
+            guard KeyCode.modifierKeys.contains(code) else { return }
+            let raw = UInt64(event.cgEvent?.flags.rawValue ?? 0)
+            if ModifierKeyState.isDown(code, flags: raw) {
+                if !heldKeys.contains(code) { heldKeys.append(code) }
+            } else {
+                heldKeys.removeAll { $0 == code }
+            }
+        case .keyDown:
+            if !heldKeys.contains(code) { heldKeys.append(code) }
+        case .keyUp:
+            heldKeys.removeAll { $0 == code }
+        default: break
+        }
+    }
+}
+
+/// キーボードの配列（JIS のときだけ、右⌥ が無いことを案内する）
+enum KeyboardLayoutInfo {
+    @MainActor static var isJIS: Bool { KBGetLayoutType(Int16(LMGetKbdType())) == kKeyboardJIS }
 }
 
 struct CursorRuleRow: View {

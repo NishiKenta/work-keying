@@ -47,7 +47,7 @@ struct ClipboardHistoryTests {
     func classify() {
         #expect(ClipboardItem.classify("https://example.com/a?b=1") == .url)
         #expect(ClipboardItem.classify("  https://example.com \n") == .url)
-        #expect(ClipboardItem.classify("mailto:a@b.jp") == .url)
+        #expect(ClipboardItem.classify("mailto:a@example.com") == .url)
         #expect(ClipboardItem.classify("見て https://example.com") == .text)
         #expect(ClipboardItem.classify("https://") == .text)
         #expect(ClipboardItem.classify("file:///etc/passwd") == .text)

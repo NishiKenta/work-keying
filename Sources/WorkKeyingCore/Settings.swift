@@ -20,8 +20,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public static let historyLimitRange = 50...2000
     /// 設定ファイルの形式。v0.1 のファイルには無く、1 として扱う。v0.2 で 2（自由ショートカット）、
     /// v0.3 で 3（オンボーディングの完了・HUD の表示）、v0.4 で 4（押し方・アプリの範囲・アプリの巡回・
-    /// カーソル速度・音声入力アプリの種類）。
-    public static let currentVersion = 4
+    /// カーソル速度・音声入力アプリの種類）、v0.5 で 5（スニペットフォルダ・複数キーの送出・フォルダを開く操作）。
+    public static let currentVersion = 5
 
     public var version: Int
 
@@ -42,6 +42,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var showsHUD: Bool
     /// 押している間だけカーソルの速さを変えるルール（v0.4 で追加。既定はどれも OFF）
     public var cursorSpeedRules: [CursorSpeedRule]
+    /// スニペットフォルダ（v0.5 で追加。並び順どおりにパネルのタブになる）。v0.4 までの設定には無く、見本の 2 つ（定型文・プロンプト）を作る
+    public var snippetFolders: [SnippetFolder]
+    /// パネルで項目を選んだら、コピーに続けて元のアプリへ貼り付ける（v0.5 Instant Paste。既定 ON）。
+    /// OFF のときは従来どおりコピーだけ（⌥↩・⌥クリック・右クリックの「コピーのみ」は ON でもコピーだけ）
+    public var autoPaste: Bool
 
     public init(
         bindings: [ShortcutBinding] = ShortcutBinding.defaultPreset(),
@@ -62,6 +67,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.onboardingCompleted = false
         self.showsHUD = true
         self.cursorSpeedRules = CursorSpeedRule.defaults()
+        self.snippetFolders = SnippetFolder.defaults
+        self.autoPaste = true
     }
 
     /// 古いバージョンの設定ファイルに無い項目は既定値で補う。
@@ -82,6 +89,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         onboardingCompleted = try c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? true
         showsHUD = try c.decodeIfPresent(Bool.self, forKey: .showsHUD) ?? d.showsHUD
         cursorSpeedRules = try c.decodeIfPresent([CursorSpeedRule].self, forKey: .cursorSpeedRules) ?? d.cursorSpeedRules
+        snippetFolders = try c.decodeIfPresent([SnippetFolder].self, forKey: .snippetFolders) ?? d.snippetFolders
+        autoPaste = try c.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? d.autoPaste
     }
 }
 

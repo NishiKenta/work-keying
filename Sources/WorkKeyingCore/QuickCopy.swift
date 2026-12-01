@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - クイックコピー（書式なし・前後の空白を除く）
 
-/// コピーするテキストの変換（v0.3 の ⇧↩・⌥↩・右クリックメニュー）。
+/// コピーするテキストの変換（v0.3 の ⇧↩・右クリックメニュー。空白を除くのは v0.5 で ⌥↩ → ⌃↩ に移した）。
 public enum TextTransform: String, CaseIterable, Sendable {
     /// そのまま（URL の項目は URL 型も付ける）
     case none
@@ -25,6 +25,15 @@ public enum TextTransform: String, CaseIterable, Sendable {
         case .none: return "コピーしました"
         case .plain: return "書式なしでコピーしました"
         case .trimmed: return "空白を除いてコピーしました"
+        }
+    }
+
+    /// 自動ペーストしたときに HUD に出す完了メッセージ（v0.5 Instant Paste）。
+    public var pastedMessage: String {
+        switch self {
+        case .none: return "貼り付けました"
+        case .plain: return "書式なしで貼り付けました"
+        case .trimmed: return "空白を除いて貼り付けました"
         }
     }
 
@@ -56,16 +65,24 @@ public enum CopyRepresentations {
 /// パネルで押したキーの意味（AppKit のイベントから作り、判定はここで行う）。
 public enum PanelKeyCommand: Equatable, Sendable {
     case move(Int)
-    /// 選択中の項目をコピー（変換つき）
+    /// 選択中の項目を確定する（変換つき）。自動ペーストが ON なら、コピーして元のアプリへ貼り付ける（v0.5 Instant Paste）
     case commit(TextTransform)
-    /// 上位 n 件目（1〜9）を即コピーして閉じる
+    /// 選択中の項目をコピーするだけ（貼り付けない。v0.5: ⌥↩）
+    case copyOnly(TextTransform)
+    /// 上位 n 件目（1〜9）を即確定して閉じる（自動ペーストが ON なら貼り付けまで）
     case quickCopy(Int)
+    /// 上位 n 件目（1〜9）をコピーするだけ（貼り付けない。v0.5: ⌥⌘1〜9）
+    case quickCopyOnly(Int)
     case nextScope
     case previousScope
     case close
     case togglePin
     case delete
     case openSettings
+    /// 選択中の履歴をスニペットフォルダへ保存（v0.5: ⌘S）
+    case saveToSnippets
+    /// n 番目（1〜9）のタブへ（v0.5: ⌃1〜⌃9）
+    case selectTab(Int)
 
     /// 修飾キー（ここでは ⇧ ⌃ ⌥ ⌘ だけを見る）
     public struct Modifiers: OptionSet, Hashable, Sendable {
@@ -82,15 +99,22 @@ public enum PanelKeyCommand: Equatable, Sendable {
     /// 入力ソースによる文字の変換（charactersIgnoringModifiers）は使わず、物理キーだけで判定する
     /// （AppKit から届いたキーと、グローバルショートカットとして Carbon から届いたキーで、同じ判定にするため。
     /// v0.3 第2回レビュー 中3）。⌘1〜⌘9 は数字の列とテンキーの数字、⌘P・⌘, は US 配列の位置のキー。
-    public static func from(keyCode: UInt16, modifiers: Modifiers) -> PanelKeyCommand? {
+    ///
+    /// queryEmpty が true（検索欄が空）のときは ← → でタブを切り替える（v0.5。入力中は文字のカーソル移動に使う）。
+    public static func from(keyCode: UInt16, modifiers: Modifiers, queryEmpty: Bool = false) -> PanelKeyCommand? {
         switch keyCode {
+        case 0x7B: return modifiers.isEmpty && queryEmpty ? .previousScope : nil  // ←
+        case 0x7C: return modifiers.isEmpty && queryEmpty ? .nextScope : nil      // →
         case 0x7E: return modifiers.isEmpty ? .move(-1) : nil          // ↑
         case 0x7D: return modifiers.isEmpty ? .move(1) : nil           // ↓
         case 0x24, 0x4C:                                                 // ↩ / テンキーの Enter
             switch modifiers {
             case []: return .commit(.none)
             case .shift: return .commit(.plain)
-            case .option: return .commit(.trimmed)
+            // v0.5: ⌥ は「コピーのみ」（貼り付けない）。前後の空白を除くのは ⌃↩ に移した
+            case .option: return .copyOnly(.none)
+            case [.shift, .option]: return .copyOnly(.plain)
+            case .control: return .commit(.trimmed)
             default: return nil
             }
         case 0x35: return .close                                         // Esc
@@ -103,17 +127,20 @@ public enum PanelKeyCommand: Equatable, Sendable {
         case 0x33: return modifiers == .command ? .delete : nil          // ⌘⌫
         default: break
         }
+        if modifiers == .control, let d = digit(keyCode: UInt32(keyCode)), (1...9).contains(d) { return .selectTab(d) }
+        if modifiers == [.command, .option], let d = digit(keyCode: UInt32(keyCode)), (1...9).contains(d) { return .quickCopyOnly(d) }
         guard modifiers == .command else { return nil }
         if let d = digit(keyCode: UInt32(keyCode)), (1...9).contains(d) { return .quickCopy(d) }
         switch keyCode {
         case 0x23: return .togglePin      // P
         case 0x2B: return .openSettings   // ,
+        case 0x01: return .saveToSnippets // S
         default: return nil
         }
     }
 
     /// 数字の列・テンキーの数字の物理キーが表す数字。
-    static func digit(keyCode: UInt32) -> Int? {
+    public static func digit(keyCode: UInt32) -> Int? {
         let row: [UInt32: Int] = [0x1D: 0, 0x12: 1, 0x13: 2, 0x14: 3, 0x15: 4, 0x17: 5, 0x16: 6, 0x1A: 7, 0x1C: 8, 0x19: 9]
         if let d = row[keyCode] { return d }
         return KeyCode.keypadDigits.firstIndex(of: keyCode)
@@ -206,7 +233,7 @@ public enum MenuBarState: Equatable, Sendable {
 }
 
 public extension PanelKeyCommand {
-    /// グローバルショートカットの組み合わせが、パネルの操作キー（⌘1〜9・↩・⇧↩・⌥↩・⇥・Esc・⌘P・⌘⌫・⌘, など）に当たるか。
+    /// グローバルショートカットの組み合わせが、パネルの操作キー（⌘1〜9・⌥⌘1〜9・↩・⇧↩・⌥↩・⌃↩・⇥・Esc・⌘P・⌘⌫・⌘, など）に当たるか。
     /// パネルの表示中は、こちらを優先する（v0.3 レビュー 中6）。テンキーの数字は、パネルでも同じ数字として扱う。
     static func from(combo: KeyCombo) -> PanelKeyCommand? {
         var mods: Modifiers = []

@@ -118,11 +118,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             args.firstIndex(of: flag).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
         }
         if args.contains("--show-panel") {
-            // --panel-scope snippets / --panel-query yaku（スクリーンショット用）
-            if let sc = value("--panel-scope").flatMap(PanelScope.init(rawValue:)) { panel.state.scope = sc }
+            // --panel-tab folder:1 / --panel-query yaku（スクリーンショット用）
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 self.panel.show()
-                if let sc = value("--panel-scope").flatMap(PanelScope.init(rawValue:)) { self.panel.state.scope = sc }
+                if let t = value("--panel-tab").flatMap({ PanelTab.parse($0, folders: self.model.settings.snippetFolders) }) { self.panel.state.tab = t }
+                if args.contains("--panel-save") { self.panel.beginSave() }
                 if let q = value("--panel-query") { self.panel.state.query = q }
                 if let h = value("--panel-hover").flatMap(Int.init) {
                     let list = self.panel.state.entries
@@ -248,13 +248,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 発動・送り直しは、そのルールが今も同じ内容で有効なときだけ（押下・タイマーが届く前に無効化・削除・変更された古いルール、
     /// 一時停止・素通し・キーの記録の間は実行しない。v0.4 第2回レビュー 中2）。離す（押し続けているキーの key-up）は必ず行う。
+    ///
+    /// ダブルタップ・長押しの発動は、押下の宛先（押した時点で確定したプロセス）を発動まで保ち、発動する時点のキー入力の受け取り先と
+    /// 照合する。今の前面のアプリがルールの範囲外なら発動しない（押してから時間切れまでの間に別のアプリへ切り替えても、
+    /// 切り替え先では発動しない。v0.5 第2回レビュー 重大1）。複数キーの送出は、この宛先のまま続くときだけ各ステップを送る。
     private func perform(_ out: TriggerGestureMachine.Output, binding: ShortcutBinding) {
         switch out {
         case .release:
             KeyOutput.shared.release(owner: binding.id)
         case .fire:
             guard HotKeyCenter.shared.isCurrent(binding) else { return }
-            fire(binding)
+            let front = HotKeyCenter.shared.frontmost()
+            switch FirePolicy.decide(style: binding.trigger, scope: binding.scope, origin: gestures.origin(binding.id),
+                                     currentTarget: binding.usesEventTap ? keyTargetPID() : front.pid, frontmostBundleID: front.bundleID) {
+            case .fire(let destination):
+                fire(binding, origin: binding.usesEventTap ? destination : nil)
+            case .outOfScope:
+                break // 範囲外のアプリでは何もしない（キーは押下の時点で止めているので、送り直しもしない）
+            case .destinationChanged:
+                Toast.show("押している間に前面のアプリが変わったため、\(binding.combo.displayString) のルールは実行しませんでした",
+                           symbol: "arrow.uturn.right.circle")
+            }
         case .passThrough(let origin):
             guard HotKeyCenter.shared.isCurrent(binding) else { return }
             passThrough(binding, origin: origin)
@@ -327,7 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         report(KeyOutput.shared.sendOnce(binding.combo, toPid: pid), sending: binding.combo)
     }
 
-    private func fire(_ binding: ShortcutBinding) {
+    /// origin は、ダブルタップ・長押しの押下の宛先（複数キーの送出の送り先として固定する。単押しは nil = 始めた時点の受け取り先）。
+    private func fire(_ binding: ShortcutBinding, origin: Int32? = nil) {
         // パネルの表示中は、パネルの操作キー（⌘1〜9・⇧↩ など）をパネルの操作として扱う。
         // 同じキーのグローバルショートカットがあっても、画面のキー表示どおりに動かす（v0.3 レビュー 中6）
         if panel.isVisible, let cmd = PanelKeyCommand.from(combo: binding.combo) {
@@ -338,10 +353,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // （Carbon のホットキーは押しっぱなしでも繰り返し届かない）
         let isCycle: Bool = { if case .cycleApps = binding.action { return true } else { return false } }()
         guard isCycle || debouncer.shouldRun(binding.id.uuidString, now: ProcessInfo.processInfo.systemUptime) else { return }
-        run(binding: binding)
+        run(binding: binding, origin: origin)
     }
 
-    private func run(binding: ShortcutBinding) {
+    private func run(binding: ShortcutBinding, origin: Int32?) {
+        // 利用者が発動した新しい操作の入口。実行中の複数キーの送出（と貼り付けの待ち）の残りは取り消す（v0.5 第2回レビュー 中1。
+        // キーを送る操作は KeyOutput の入口でも取り消す。押し続けているキーの離脱は別に扱う）
+        KeyOutput.shared.cancelSequences()
         switch binding.action {
         case .showPanel:
             panel.toggle()
@@ -362,13 +380,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .expandSnippet(let id):
             copier.copySnippet(id: id)
         case .voiceInput(let v):
-            runVoice(v, bindingID: binding.id)
+            runVoice(v, binding: binding, origin: origin)
         case .openURL(let raw):
             openURL(raw)
         case .sendKeys(let combo):
             guard ShortcutValidator.sendRejection(combo) == nil else { NSSound.beep(); return } // 予約キー（⌘V）は送らない
             guard requireAccessibility("ショートカットを送れません") else { return }
             report(KeyOutput.shared.sendOnce(combo), sending: combo, done: ("\(combo.displayString) を送信", "keyboard"))
+        case .sendKeySequence(let keys):
+            // 予約キー（⌘V）を含む並び・空の並び・上限を超える並びは送らない（設定画面でもエラーになり登録されない）
+            guard !keys.isEmpty, keys.count <= KeySequence.maxKeys, !keys.contains(where: { ShortcutValidator.sendRejection($0) != nil }) else {
+                NSSound.beep()
+                return
+            }
+            guard requireAccessibility("ショートカットを送れません") else { return }
+            sendKeys(keys, binding: binding, origin: origin, done: ("\(KeySequence.display(keys)) を送信", "keyboard"))
+        case .openSnippetFolder(let id):
+            guard model.settings.snippetFolders.contains(where: { $0.id == id }) else { NSSound.beep(); return }
+            panel.show(tab: .folder(id))
         case .cycleApps(let cfg):
             panel.hide(animated: false)
             AppCycleService.cycle(bindingID: binding.id, config: cfg)
@@ -397,7 +426,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func runVoice(_ v: VoiceInputConfig, bindingID: UUID) {
+    private func runVoice(_ v: VoiceInputConfig, binding: ShortcutBinding, origin: Int32?) {
+        let bindingID = binding.id
         let appLabel = v.appName.isEmpty ? "音声入力アプリ" : v.appName
         switch v.method {
         case .systemDictation:
@@ -421,8 +451,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return
             }
+            if v.method == .tap, v.keysToSend.count > 1 {
+                guard !v.keysToSend.contains(where: { ShortcutValidator.sendRejection($0) != nil }) else { NSSound.beep(); return }
+                sendKeys(v.keysToSend, binding: binding, origin: origin, done: ("\(appLabel) 起動", "waveform"))
+                return
+            }
             report(v.method == .tap ? KeyOutput.shared.sendOnce(v.key) : KeyOutput.shared.hold(v.key, owner: bindingID), sending: v.key,
                    done: ("\(appLabel) 起動", "waveform"))
+        }
+    }
+
+    /// 2〜3 個のキーを順番に送り、最後のステップの結果で知らせる（v0.5 第1回レビュー 重大1）。
+    /// 途中で一時停止・素通し・ルールの変更・送り先のアプリの切り替えがあれば、残りは送らない。
+    private func sendKeys(_ keys: [KeyCombo], binding: ShortcutBinding, origin: Int32?, done: (message: String, symbol: String)) {
+        KeyOutput.shared.sendSequence(
+            keys, bindingID: binding.id, origin: origin,
+            isRuleCurrent: { HotKeyCenter.shared.isCurrent(binding) },
+            isBlocked: { HotKeyCenter.shared.isBlocked },
+            destination: { FocusedApp.pid() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        ) { [weak self] result in
+            switch result {
+            case .finished: HUD.success(done.message, symbol: done.symbol)
+            case .failed(let key, let o): self?.report(o, sending: key)
+            case .cancelled(.superseded): break // 次の送出が始まった（その結果を知らせる）
+            case .cancelled(let reason): Toast.show(reason.message, symbol: "exclamationmark.triangle.fill")
+            }
         }
     }
 
@@ -576,13 +629,19 @@ enum DemoData {
         // スニペットの見本（タグ・変数つき）
         var snippets = Snippet.defaults
         for i in snippets.indices {
-            snippets[i].tags = [["翻訳", "AI"], ["要約", "AI"], ["開発"], ["メール"]][i % 4]
+            snippets[i].tags = i < 4 ? [["翻訳", "AI"], ["要約", "AI"], ["開発"], ["メール"]][i] : ["挨拶"]
         }
-        let daily = Snippet(title: "日報の見出し", body: "## {{date}} 日報\n- 作成: {{datetime}}\n- 今日やったこと:\n- 明日やること:", keyword: "nippo", tags: ["日報", "定型"])
+        let daily = Snippet(title: "日報の見出し", body: "## {{date}} 日報\n- 作成: {{datetime}}\n- 今日やったこと:\n- 明日やること:", keyword: "nippo",
+                            tags: ["日報", "定型"], folderID: SnippetFolder.phrasesID)
         snippets.insert(daily, at: 0)
+        // v0.5: フォルダ（定型文・プロンプト・返信）
+        var s = AppSettings()
+        let replies = SnippetFolder(title: "返信")
+        s.snippetFolders.append(replies)
+        snippets.append(Snippet(title: "日程調整", body: "ご都合のよい日時を 2〜3 候補いただけますと幸いです。", keyword: "nittei", folderID: replies.id))
+        snippets.append(Snippet(title: "受領の連絡", body: "資料を受け取りました。確認して明日中にご連絡します。", keyword: "juryo", folderID: replies.id))
         store.saveSnippets(snippets)
         // 設定画面の見本: 自由ショートカット（アプリ巡回・テンキー・音声入力・スニペット・URL・キー送出・押し方・アプリの範囲）
-        var s = AppSettings()
         // 2 番目（--edit-binding 1）: アプリの巡回（macOS 標準のアプリ）
         s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: 0x6B), action: .cycleApps(CycleAppsConfig(apps: [
             CycleApp(bundleID: "com.apple.Safari", name: "Safari"),
@@ -592,8 +651,10 @@ enum DemoData {
             CycleApp(bundleID: "com.apple.finder", name: "Finder"),
         ]))))
         // 3 番目（--edit-binding 2）: ダブルタップの音声入力（Typeless）。ターミナルでは無効
+        var typeless = VoiceApp.typeless.defaultConfig
+        typeless.key = KeyCombo(keyCode: 0x50) // v0.5: 仮想キー F19 を Typeless に覚えさせて送る
         s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.space, modifiers: KeyCombo.cmd | KeyCombo.shift),
-                                          action: .voiceInput(VoiceApp.typeless.defaultConfig), trigger: .doubleTap,
+                                          action: .voiceInput(typeless), trigger: .doubleTap,
                                           scope: AppScope(mode: .exclude, apps: [ScopedApp(bundleID: "com.apple.Terminal", name: "ターミナル")])))
         _ = ShortcutTemplate.append(ShortcutBinding.numpadPreset(), to: &s.bindings)
         s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypad4, modifiers: KeyCombo.shift),
@@ -606,6 +667,12 @@ enum DemoData {
                                           action: .openURL("https://github.com/"), enabled: false))
         s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypadEnter, modifiers: KeyCombo.shift),
                                           action: .sendKeys(KeyCombo(keyCode: 0x24, modifiers: KeyCombo.cmd)), trigger: .longPress))
+        // v0.5: 3 つのキーを順に送る（⌘A → ⌘C → ⌃⌥F19）・スニペットフォルダを直接開く
+        s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypadDivide, modifiers: KeyCombo.shift),
+                                          action: .sendKeys([KeyCombo(keyCode: 0x00, modifiers: KeyCombo.cmd), KeyCombo(keyCode: 0x08, modifiers: KeyCombo.cmd),
+                                                             KeyCombo(keyCode: 0x50, modifiers: KeyCombo.control | KeyCombo.option)])))
+        s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypad6, modifiers: KeyCombo.shift),
+                                          action: .openSnippetFolder(id: SnippetFolder.promptsID)))
         // カーソル速度の見本（右⌥ で加速・右⇧ で精密）
         s.cursorSpeedRules = [CursorSpeedRule(enabled: true, keyCode: KeyCode.rightOption, multiplier: 2.5),
                               CursorSpeedRule(enabled: true, keyCode: KeyCode.rightShift, multiplier: 0.4)]

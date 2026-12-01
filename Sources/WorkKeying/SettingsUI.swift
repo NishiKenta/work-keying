@@ -60,6 +60,8 @@ final class SettingsRouter: ObservableObject {
     @Published var shortcutsView: ShortcutsViewMode = .list
     /// 取り込みの確認待ちの内容
     @Published var pendingImport: PendingImport?
+    /// スニペットの取り込みの確認（v0.5: JSON・Clipy の snippets.xml）
+    @Published var pendingSnippetImport: PendingSnippetImport?
 }
 
 enum ShortcutsViewMode: String, CaseIterable, Identifiable {
@@ -167,6 +169,9 @@ struct SettingsView: View {
         }
         .sheet(item: $router.pendingImport) { pending in
             ImportReviewSheet(model: model, pending: pending) { router.pendingImport = nil }
+        }
+        .sheet(item: $router.pendingSnippetImport) { pending in
+            SnippetImportSheet(model: model, pending: pending) { router.pendingSnippetImport = nil }
         }
     }
 }
@@ -388,6 +393,16 @@ struct GeneralPane: View {
     var body: some View {
         Form {
             Section {
+                Toggle(isOn: $model.settings.autoPaste) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("選んだらすぐ貼り付ける（自動ペースト）")
+                        Text("パネルで履歴・スニペットを選ぶ（↩・⌘1〜9・ダブルクリック）と、コピーしてパネルを閉じ、元のアプリへそのまま貼り付けます。⌥↩・⌥ダブルクリック・右クリックの「コピーのみ」はコピーだけ。元のアプリへ戻れなかったとき（別のアプリへ切り替えた・アプリが終了した・一時停止中など）は貼り付けずにコピーだけにして知らせます。アクセシビリティ権限が必要です。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            } header: { Text("パネル") }
+
+            Section {
                 Toggle(isOn: $model.settings.commandKanaSwitch) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("左右の ⌘ 空打ちで「英数 / かな」を切り替え")
@@ -555,80 +570,165 @@ struct GeneralPane: View {
 
 // MARK: スニペット
 
+/// スニペットの一覧の絞り込み（フォルダ）
+enum SnippetFolderFilter: Hashable {
+    case all
+    case folder(UUID)
+    case unfiled
+}
+
 struct SnippetsPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var router: SettingsRouter
     @StateObject private var _selected = Box<UUID?>(nil)
     private var selected: UUID? { get { _selected.value } nonmutating set { _selected.value = newValue } }
     @StateObject private var _filter = Box<String>("")
+    @StateObject private var _folder = Box<SnippetFolderFilter>(.all)
+    private var folder: SnippetFolderFilter { get { _folder.value } nonmutating set { _folder.value = newValue } }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(.secondary)
-                    TextField("タイトル・タグで絞り込み", text: $_filter.value).textFieldStyle(.plain).font(.system(size: 12))
-                }
-                .padding(.horizontal, 10).padding(.vertical, 7)
-                Divider()
-                List(selection: $_selected.value) {
-                    ForEach(visible) { s in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(s.title.isEmpty ? "無題" : s.title).lineLimit(1)
-                            HStack(spacing: 4) {
-                                if !s.keyword.isEmpty { Text(s.keyword).font(.caption).foregroundStyle(.secondary) }
-                                ForEach(s.tags.prefix(3), id: \.self) { t in TagChip(text: t, small: true) }
+        VStack(alignment: .leading, spacing: 10) {
+            folderBar
+            HStack(alignment: .top, spacing: 14) {
+                VStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(.secondary)
+                        TextField("タイトル・タグで絞り込み", text: $_filter.value).textFieldStyle(.plain).font(.system(size: 12))
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    Divider()
+                    List(selection: $_selected.value) {
+                        ForEach(visible) { s in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(s.title.isEmpty ? "無題" : s.title).lineLimit(1)
+                                HStack(spacing: 4) {
+                                    if folder == .all, let f = model.settings.snippetFolders.first(where: { $0.id == s.folderID }) {
+                                        Label(f.title, systemImage: "folder").font(.caption).foregroundStyle(.secondary).labelStyle(.titleAndIcon)
+                                    }
+                                    if !s.keyword.isEmpty { Text(s.keyword).font(.caption).foregroundStyle(.secondary) }
+                                    ForEach(s.tags.prefix(3), id: \.self) { t in TagChip(text: t, small: true) }
+                                }
                             }
+                            .padding(.vertical, 2)
+                            .tag(s.id)
                         }
-                        .padding(.vertical, 2)
-                        .tag(s.id)
+                        .onMove { from, to in
+                            // 絞り込み中は並び替えない（見えていない項目との位置関係が分からないため。上下のボタンは使える）
+                            guard _filter.value.isEmpty, folder == .all else { return }
+                            model.snippets.move(fromOffsets: from, toOffset: to)
+                        }
                     }
-                    .onMove { from, to in
-                        // 絞り込み中は並び替えない（見えていない項目との位置関係が分からないため）
-                        guard _filter.value.isEmpty else { return }
-                        model.snippets.move(fromOffsets: from, toOffset: to)
+                    .scrollContentBackground(.hidden)
+                    Divider()
+                    HStack(spacing: 0) {
+                        Button { addSnippet() } label: { Image(systemName: "plus").frame(width: 26, height: 22) }.help("追加")
+                        Button { removeSelected() } label: { Image(systemName: "minus").frame(width: 26, height: 22) }
+                            .disabled(selected == nil).help("削除")
+                        Divider().frame(height: 14).padding(.horizontal, 4)
+                        Button { moveSelected(-1) } label: { Image(systemName: "chevron.up").frame(width: 24, height: 22) }
+                            .disabled(!canMove(-1)).help("上へ")
+                        Button { moveSelected(1) } label: { Image(systemName: "chevron.down").frame(width: 24, height: 22) }
+                            .disabled(!canMove(1)).help("下へ")
+                        Spacer()
+                        Text("\(visible.count) 件").font(.caption).foregroundStyle(.secondary).padding(.trailing, 6)
                     }
+                    .buttonStyle(.borderless)
+                    .padding(4)
                 }
-                .scrollContentBackground(.hidden)
-                Divider()
-                HStack(spacing: 0) {
-                    Button { addSnippet() } label: { Image(systemName: "plus").frame(width: 26, height: 22) }.help("追加")
-                    Button { removeSelected() } label: { Image(systemName: "minus").frame(width: 26, height: 22) }
-                        .disabled(selected == nil).help("削除")
-                    Divider().frame(height: 14).padding(.horizontal, 4)
-                    Button { moveSelected(-1) } label: { Image(systemName: "chevron.up").frame(width: 24, height: 22) }
-                        .disabled(!canMove(-1)).help("上へ")
-                    Button { moveSelected(1) } label: { Image(systemName: "chevron.down").frame(width: 24, height: 22) }
-                        .disabled(!canMove(1)).help("下へ")
-                    Spacer()
-                    Text("\(model.snippets.count) 件").font(.caption).foregroundStyle(.secondary).padding(.trailing, 6)
+                .frame(width: 232)
+                .glassSurface(RoundedRectangle(cornerRadius: 14, style: .continuous), shadow: false)
+                if let idx = model.snippets.firstIndex(where: { $0.id == selected }) {
+                    SnippetEditor(snippet: $model.snippets[idx], model: model, router: router)
+                } else {
+                    Text("スニペットを選択してください").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .buttonStyle(.borderless)
-                .padding(4)
-            }
-            .frame(width: 232)
-            .glassSurface(RoundedRectangle(cornerRadius: 14, style: .continuous), shadow: false)
-            if let idx = model.snippets.firstIndex(where: { $0.id == selected }) {
-                SnippetEditor(snippet: $model.snippets[idx], model: model, router: router)
-            } else {
-                Text("スニペットを選択してください").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
-        .onAppear { if selected == nil { selected = model.snippets.first?.id } }
+        .onAppear { if selected == nil { selected = visible.first?.id } }
+        .onChange(of: model.settings.snippetFolders) {
+            // 消したフォルダを選んでいたら「すべて」へ
+            if case .folder(let id) = folder, !model.settings.snippetFolders.contains(where: { $0.id == id }) { folder = .all }
+        }
+    }
+
+    // MARK: フォルダのバー（すべて / 各フォルダ / 未分類 ＋ フォルダの操作・書き出し・読み込み）
+
+    private var folderBar: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    chip(.all, title: "すべて", symbol: "square.stack", count: model.snippets.count)
+                    ForEach(model.settings.snippetFolders) { f in
+                        chip(.folder(f.id), title: f.title, symbol: "folder",
+                             count: SnippetLibrary.snippets(in: f.id, from: model.snippets, folders: model.settings.snippetFolders).count)
+                    }
+                    let unfiled = SnippetLibrary.snippets(in: nil, from: model.snippets, folders: model.settings.snippetFolders).count
+                    if unfiled > 0 { chip(.unfiled, title: SnippetLibrary.unfiledTitle, symbol: "tray", count: unfiled) }
+                }
+                .padding(.vertical, 2)
+            }
+            Menu {
+                Button { newFolder() } label: { Label("新しいフォルダ…", systemImage: "folder.badge.plus") }
+                    .disabled(model.settings.snippetFolders.count >= SnippetLibrary.maxFolders)
+                if case .folder(let id) = folder {
+                    Button { renameFolder(id) } label: { Label("名前を変更…", systemImage: "pencil") }
+                    Button { model.moveSnippetFolder(id, by: -1) } label: { Label("前へ移動", systemImage: "arrow.left") }
+                        .disabled(model.settings.snippetFolders.first?.id == id)
+                    Button { model.moveSnippetFolder(id, by: 1) } label: { Label("後ろへ移動", systemImage: "arrow.right") }
+                        .disabled(model.settings.snippetFolders.last?.id == id)
+                    Divider()
+                    Button(role: .destructive) { deleteFolder(id) } label: { Label("フォルダを削除…", systemImage: "trash") }
+                }
+                Divider()
+                Button { SnippetTransferUI.export(model: model) } label: { Label("フォルダとスニペットを JSON に書き出す…", systemImage: "square.and.arrow.up") }
+                Button { SnippetTransferUI.chooseImport(router: router) } label: {
+                    Label("読み込む（JSON・Clipy の snippets.xml）…", systemImage: "square.and.arrow.down")
+                }
+            } label: { Label("フォルダ", systemImage: "folder.badge.gearshape") }
+                .fixedSize()
+        }
+    }
+
+    private func chip(_ f: SnippetFolderFilter, title: String, symbol: String, count: Int) -> some View {
+        let on = folder == f
+        return Button {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) { folder = f }
+            selected = visible.first?.id
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: on && symbol == "folder" ? "folder.fill" : symbol).font(.system(size: 10.5, weight: .semibold))
+                Text(title).font(.system(size: 12, weight: on ? .semibold : .medium)).lineLimit(1)
+                Text("\(count)").font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .foregroundStyle(on ? Color.primary : Color.secondary)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Capsule().fill(on ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05)))
+            .overlay(Capsule().strokeBorder(on ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private var visible: [Snippet] {
+        let inFolder: [Snippet]
+        switch folder {
+        case .all: inFolder = model.snippets
+        case .folder(let id): inFolder = SnippetLibrary.snippets(in: id, from: model.snippets, folders: model.settings.snippetFolders)
+        case .unfiled: inFolder = SnippetLibrary.snippets(in: nil, from: model.snippets, folders: model.settings.snippetFolders)
+        }
         let q = PanelSearch.normalize(_filter.value)
-        guard !q.isEmpty else { return model.snippets }
-        return model.snippets.filter { s in
+        guard !q.isEmpty else { return inFolder }
+        return inFolder.filter { s in
             ([s.title, s.keyword] + s.tags).contains { PanelSearch.normalize($0).contains(q) }
         }
     }
 
     private func addSnippet() {
-        let s = Snippet(title: "新しいスニペット", body: "{{clipboard}}", keyword: "")
+        var folderID: UUID?
+        if case .folder(let id) = folder { folderID = id }
+        let s = Snippet(title: "新しいスニペット", body: "{{clipboard}}", keyword: "", folderID: folderID)
         model.snippets.append(s)
         selected = s.id
         _filter.value = ""
@@ -636,18 +736,206 @@ struct SnippetsPane: View {
 
     private func removeSelected() {
         guard let id = selected, let i = model.snippets.firstIndex(where: { $0.id == id }) else { return }
+        let list = visible
+        let pos = list.firstIndex { $0.id == id } ?? 0
         model.snippets.remove(at: i)
-        selected = model.snippets.indices.contains(i) ? model.snippets[i].id : model.snippets.last?.id
+        let after = visible
+        selected = after.indices.contains(pos) ? after[pos].id : after.last?.id
     }
 
-    private func canMove(_ d: Int) -> Bool {
-        guard _filter.value.isEmpty, let id = selected, let i = model.snippets.firstIndex(where: { $0.id == id }) else { return false }
-        return model.snippets.indices.contains(i + d)
+    /// 見えている一覧の中で、となりの項目と入れ替えられるか
+    private func neighbor(_ d: Int) -> (Int, Int)? {
+        guard let id = selected else { return nil }
+        let list = visible
+        guard let pos = list.firstIndex(where: { $0.id == id }), list.indices.contains(pos + d),
+              let a = model.snippets.firstIndex(where: { $0.id == id }),
+              let b = model.snippets.firstIndex(where: { $0.id == list[pos + d].id }) else { return nil }
+        return (a, b)
     }
+
+    private func canMove(_ d: Int) -> Bool { neighbor(d) != nil }
 
     private func moveSelected(_ d: Int) {
-        guard canMove(d), let id = selected, let i = model.snippets.firstIndex(where: { $0.id == id }) else { return }
-        model.snippets.swapAt(i, i + d)
+        guard let (a, b) = neighbor(d) else { return }
+        model.snippets.swapAt(a, b)
+    }
+
+    // MARK: フォルダの操作
+
+    private func newFolder() {
+        guard let name = TextPrompt.ask(title: "新しいフォルダ", message: "フォルダの名前を入力してください", defaultValue: "",
+                                        ok: "作成") else { return }
+        if let f = model.addSnippetFolder(name) { folder = .folder(f.id) }
+    }
+
+    private func renameFolder(_ id: UUID) {
+        let current = model.settings.snippetFolders.first { $0.id == id }?.title ?? ""
+        guard let name = TextPrompt.ask(title: "フォルダの名前を変更", message: "新しい名前を入力してください", defaultValue: current,
+                                        ok: "変更") else { return }
+        model.renameSnippetFolder(id, to: name)
+    }
+
+    private func deleteFolder(_ id: UUID) {
+        let title = model.settings.snippetFolders.first { $0.id == id }?.title ?? ""
+        let count = SnippetLibrary.snippets(in: id, from: model.snippets, folders: model.settings.snippetFolders).count
+        let a = NSAlert()
+        a.messageText = "フォルダ「\(title)」を削除しますか？"
+        a.informativeText = count == 0 ? "フォルダは空です。" : "中のスニペット \(count) 件は「未分類」に移すか、一緒に削除できます。"
+        a.addButton(withTitle: count == 0 ? "削除" : "未分類に移して削除")
+        if count > 0 { a.addButton(withTitle: "スニペットも削除") }
+        a.addButton(withTitle: "キャンセル")
+        let r = a.runModal()
+        switch r {
+        case .alertFirstButtonReturn: model.deleteSnippetFolder(id, deletingSnippets: false)
+        case .alertSecondButtonReturn where count > 0: model.deleteSnippetFolder(id, deletingSnippets: true)
+        default: return
+        }
+        folder = .all
+    }
+}
+
+/// 1 行の文字を入力してもらう（フォルダの名前）。キャンセルなら nil。
+@MainActor
+enum TextPrompt {
+    static func ask(title: String, message: String, defaultValue: String, ok: String) -> String? {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = message
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = defaultValue
+        field.placeholderString = "例: 定型文"
+        a.accessoryView = field
+        a.addButton(withTitle: ok)
+        a.addButton(withTitle: "キャンセル")
+        a.window.initialFirstResponder = field
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        let v = SnippetLibrary.normalizedTitle(field.stringValue)
+        return v.isEmpty ? nil : v
+    }
+}
+
+// MARK: スニペットの書き出し・読み込み（v0.5）
+
+struct PendingSnippetImport: Identifiable {
+    let id = UUID()
+    let fileName: String
+    let parsed: SnippetTransfer.Parsed
+}
+
+@MainActor
+enum SnippetTransferUI {
+    private static var importToken = OperationToken()
+
+    struct ReadFailure: Error { let message: String }
+
+    static func export(model: AppModel) {
+        let data: Data
+        do { data = try model.exportSnippetsData() } catch let e as SnippetTransfer.ParseError {
+            Toast.show("書き出せません: \(e.message)", symbol: "exclamationmark.triangle.fill")
+            return
+        } catch {
+            Toast.show("スニペットを書き出せませんでした", symbol: "exclamationmark.triangle.fill")
+            return
+        }
+        let p = NSSavePanel()
+        p.allowedContentTypes = [.json]
+        p.nameFieldStringValue = SnippetTransfer.suggestedFileName()
+        p.message = "フォルダとスニペットの本文を、暗号化していない JSON で書き出します（自分だけが読める権限で保存）。社内で配るときは中身を確認してください"
+        guard p.runModal() == .OK, let url = p.url else { return }
+        do {
+            try SettingsTransfer.writeExport(data, to: url)
+            HUD.success("スニペットを書き出しました", symbol: "square.and.arrow.up.fill")
+        } catch {
+            Toast.show("ファイルに書けませんでした（\(error.localizedDescription)）", symbol: "exclamationmark.triangle.fill")
+        }
+    }
+
+    static func chooseImport(router: SettingsRouter) {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [.json, .xml]
+        p.allowsMultipleSelection = false
+        p.canChooseDirectories = false
+        p.message = "Work Keying のスニペット（JSON）か、Clipy から書き出した snippets.xml を選んでください"
+        guard p.runModal() == .OK, let url = p.url else { return }
+        let path = url.path
+        let name = url.lastPathComponent
+        let op = importToken.begin()
+        DispatchQueue.global(qos: .userInitiated).async {
+            // リンクをたどらず、通常のファイルだけを上限まで読む（設定の読み込みと同じ）
+            let result: Result<SnippetTransfer.Parsed, ReadFailure> = {
+                switch SettingsTransfer.readImportFile(path: path) {
+                case .failure(let e): return .failure(ReadFailure(message: e.message))
+                case .success(let d):
+                    switch SnippetTransfer.parse(d) {
+                    case .failure(let e): return .failure(ReadFailure(message: e.message))
+                    case .success(let p): return .success(p)
+                    }
+                }
+            }()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard importToken.isCurrent(op) else { return }
+                    switch result {
+                    case .failure(let f): Toast.show(f.message, symbol: "exclamationmark.triangle.fill")
+                    case .success(let parsed): router.pendingSnippetImport = PendingSnippetImport(fileName: name, parsed: parsed)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// スニペットの取り込みの確認（今のスニペットに追加する。今のスニペット・フォルダは変えない）。
+struct SnippetImportSheet: View {
+    @ObservedObject var model: AppModel
+    let pending: PendingSnippetImport
+    let onClose: () -> Void
+
+    var body: some View {
+        let plan = SnippetTransfer.plan(pending.parsed, currentFolders: model.settings.snippetFolders, currentSnippets: model.snippets)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "square.and.arrow.down.fill").font(.system(size: 20)).foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("スニペットを読み込む").font(.headline)
+                    Text("\(pending.fileName) — \(pending.parsed.source.label)")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Label("フォルダ \(pending.parsed.folders.count) 個・スニペット \(pending.parsed.snippets.count) 件のうち、新しいフォルダ \(plan.report.addedFolders) 個・スニペット \(plan.report.addedSnippets) 件を追加します",
+                      systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                ForEach(plan.report.notes, id: \.self) { n in
+                    Label(n, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                Label("同じ名前のフォルダがあれば、そのフォルダに入れます。今のスニペット・フォルダ・ショートカットは変えません。取り込む前に settings.json と snippets.json を別名で保存します。",
+                      systemImage: "externaldrive.badge.checkmark")
+                    .foregroundStyle(.secondary)
+            }
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+            if let reason = model.importBlockedReason {
+                Label(reason, systemImage: "xmark.octagon.fill").foregroundStyle(.red).font(.callout)
+            }
+            HStack {
+                Spacer()
+                Button("キャンセル", action: onClose).keyboardShortcut(.cancelAction)
+                Button("追加する") {
+                    switch model.applySnippetImport(plan) {
+                    case .success:
+                        HUD.success("スニペット \(plan.report.addedSnippets) 件を読み込みました", symbol: "square.and.arrow.down.fill")
+                        onClose()
+                    case .failure(let f):
+                        Toast.show(f.message, symbol: "exclamationmark.triangle.fill")
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.importBlockedReason != nil || plan.report.addedSnippets + plan.report.addedFolders == 0)
+            }
+        }
+        .padding(22)
+        .frame(width: 520)
     }
 }
 
@@ -675,12 +963,27 @@ struct SnippetEditor: View {
         Form {
             Section {
                 TextField("タイトル", text: $snippet.title)
+                Picker("フォルダ", selection: $snippet.folderID) {
+                    Text(SnippetLibrary.unfiledTitle).tag(UUID?.none)
+                    ForEach(model.settings.snippetFolders) { f in Text(f.title).tag(UUID?.some(f.id)) }
+                    if let id = snippet.folderID, !model.settings.snippetFolders.contains(where: { $0.id == id }) {
+                        Text("（削除済み → 未分類）").tag(UUID?.some(id))
+                    }
+                }
                 TextField("キーワード", text: $snippet.keyword, prompt: Text("検索用（例: yaku）"))
                 TextField("タグ", text: $tagText.value, prompt: Text("カンマ・空白区切り（例: 翻訳, AI）"))
                     .onSubmit { commitTags() }
                     .onChange(of: tagText.value) { commitTags() }
                 if !snippet.tags.isEmpty {
                     HStack(spacing: 4) { ForEach(snippet.tags, id: \.self) { TagChip(text: $0) } }
+                }
+            }
+            let problems = SnippetTransfer.problems(of: snippet)
+            if !problems.isEmpty {
+                Section {
+                    Label("書き出し・読み込みの上限を超えています: \(problems.joined(separator: "、"))。このままでも使えますが、JSON に書き出すには短くしてください",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange)
                 }
             }
             Section {

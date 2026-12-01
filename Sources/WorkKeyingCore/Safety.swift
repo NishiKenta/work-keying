@@ -39,8 +39,9 @@ public extension ShortcutValidator {
     /// キーを送る割り当てのうち、トリガー・送出キーとも有効で、同じキーの重複でも負けていない（登録されうる）もの。
     /// 合成キーとの衝突そのものは含めない（送出ルール同士で循環しないように）。
     static func isEligibleSender(_ b: ShortcutBinding, in bindings: [ShortcutBinding]) -> Bool {
-        guard b.enabled, let sent = b.action.sentCombo, !isReserved(b.combo), !b.combo.isModifierKeyOnly,
-              !isReserved(sent), sent != b.combo else { return false }
+        let sent = b.action.sentCombos
+        guard b.enabled, !sent.isEmpty, sent.count <= KeySequence.maxKeys, !isReserved(b.combo), !b.combo.isModifierKeyOnly,
+              !sent.contains(where: isReserved), !sent.contains(b.combo) else { return false }
         if case .voiceInput(let v) = b.action, v.method == .activateApp { return false }
         return bindings.first { $0.enabled && $0.combo == b.combo }?.id == b.id
     }
@@ -52,7 +53,7 @@ public extension ShortcutValidator {
         if case .combo(let c) = dictation { blocked.insert(c) }
         // ショートカット送出・音声入力アプリ用に送るキー（送ったキーで別の割り当てが発火しないように）。
         // 実際に登録される送出ルールの送出キーだけを数える（登録されないルールが、正常な別ルールを無効にしないように）
-        for b in bindings where isEligibleSender(b, in: bindings) { if let c = b.action.sentCombo { blocked.insert(c) } }
+        for b in bindings where isEligibleSender(b, in: bindings) { blocked.formUnion(b.action.sentCombos) }
         if commandKanaSwitch {
             blocked.insert(KeyCombo(keyCode: KeyCode.jisEisu))
             blocked.insert(KeyCombo(keyCode: KeyCode.jisKana))
@@ -74,6 +75,8 @@ public extension AppSettings {
             r.multiplier = CursorSpeedRule.clamp(r.multiplier)
             return r
         }
+        // スニペットフォルダは上限の数まで・ID の重複なし・名前を整える（v0.5）
+        s.snippetFolders = SnippetLibrary.sanitized(s.snippetFolders)
         return s
     }
 }

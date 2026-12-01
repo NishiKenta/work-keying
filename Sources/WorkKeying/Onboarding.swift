@@ -214,7 +214,7 @@ struct OnboardingView: View {
                         KeyCaps(combo: b.combo, size: 11)
                             .frame(width: 120, alignment: .leading)
                         Image(systemName: b.action.kind.symbol).foregroundStyle(b.action.kind.tint).frame(width: 16)
-                        Text(b.action.label(snippets: model.snippets)).font(.system(size: 12.5)).lineLimit(1)
+                        Text(b.action.label(snippets: model.snippets, folders: model.settings.snippetFolders)).font(.system(size: 12.5)).lineLimit(1)
                         Spacer()
                     }
                 }

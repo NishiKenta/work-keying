@@ -158,12 +158,13 @@ struct V03PanelTests {
         #expect(PanelKeyCommand.from(keyCode: 0x12, modifiers: [.command, .shift]) == nil)
     }
 
-    @Test("↩ はそのまま、⇧↩ は書式なし、⌥↩ は空白を除く。テンキーの Enter も同じ")
+    @Test("↩ はそのまま、⇧↩ は書式なし、⌃↩ は空白を除く（v0.5 で ⌥↩ から移動）、⌥↩ はコピーのみ。テンキーの Enter も同じ")
     func returnVariants() {
         for code: UInt16 in [0x24, 0x4C] {
             #expect(PanelKeyCommand.from(keyCode: code, modifiers: []) == .commit(.none))
             #expect(PanelKeyCommand.from(keyCode: code, modifiers: .shift) == .commit(.plain))
-            #expect(PanelKeyCommand.from(keyCode: code, modifiers: .option) == .commit(.trimmed))
+            #expect(PanelKeyCommand.from(keyCode: code, modifiers: .control) == .commit(.trimmed))
+            #expect(PanelKeyCommand.from(keyCode: code, modifiers: .option) == .copyOnly(.none))
             #expect(PanelKeyCommand.from(keyCode: code, modifiers: [.shift, .command]) == nil)
         }
     }

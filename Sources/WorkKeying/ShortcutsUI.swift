@@ -128,7 +128,7 @@ struct ShortcutsPane: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach($model.settings.bindings) { $b in
-                    BindingRow(binding: $b, snippets: model.snippets,
+                    BindingRow(binding: $b, snippets: model.snippets, folders: model.settings.snippetFolders,
                                issues: ShortcutValidator.issues(for: b, in: settings, snippetIDs: Set(model.snippets.map(\.id)))
                                    + runtimeIssues(b),
                                failure: hotKeys.failures[b.id],
@@ -169,7 +169,8 @@ struct ShortcutsPane: View {
 
     /// 空いている F13〜F20 を仮のトリガーにして、新しいルールを編集画面で開く（保存するまで一覧には入らない）。
     private func addRule(_ kind: ShortcutAction.Kind) {
-        editing.value = ShortcutBinding(combo: Self.spareCombo(model.settings.bindings), action: kind.defaultAction(snippets: model.snippets))
+        editing.value = ShortcutBinding(combo: Self.spareCombo(model.settings.bindings),
+                                        action: kind.defaultAction(snippets: model.snippets, folders: model.settings.snippetFolders))
     }
 
     private func applyTemplate(_ t: ShortcutTemplate) {
@@ -180,25 +181,13 @@ struct ShortcutsPane: View {
 
 extension ShortcutAction.Kind {
     /// 「ルールを追加」に出す操作（v0.1 の音声入力トグルは voiceInput に統合したので出さない）
-    static let addable: [ShortcutAction.Kind] = [.activateApp, .cycleApps, .voiceInput, .sendKeys, .openURL, .expandSnippet, .showPanel, .screenshotToClipboard]
-
-    func defaultAction(snippets: [Snippet]) -> ShortcutAction {
-        switch self {
-        case .showPanel: return .showPanel
-        case .voiceInput: return .voiceInput(VoiceApp.typeless.defaultConfig)
-        case .activateApp: return .activateApp(bundleID: "", name: "")
-        case .cycleApps: return .cycleApps(CycleAppsConfig())
-        case .openURL: return .openURL("https://")
-        case .sendKeys: return .sendKeys(KeyCombo(keyCode: 0x15, modifiers: KeyCombo.cmd | KeyCombo.shift))
-        case .screenshotToClipboard: return .screenshotToClipboard
-        case .toggleDictation: return .toggleDictation
-        case .expandSnippet: return snippets.first.map { .expandSnippet(id: $0.id) } ?? .showPanel
-        }
-    }
+    static let addable: [ShortcutAction.Kind] = [.activateApp, .cycleApps, .voiceInput, .sendKeys, .openURL, .expandSnippet, .showPanel,
+                                                 .openSnippetFolder, .screenshotToClipboard]
 
     var tint: Color {
         switch self {
         case .showPanel: return .blue
+        case .openSnippetFolder: return .brown
         case .voiceInput: return .cyan
         case .activateApp: return .teal
         case .cycleApps: return .orange
@@ -232,6 +221,7 @@ extension ShortcutIssue {
 struct BindingRow: View {
     @Binding var binding: ShortcutBinding
     let snippets: [Snippet]
+    var folders: [SnippetFolder] = []
     let issues: [ShortcutIssue]
     /// macOS がホットキーの登録を拒否した理由（v0.4: 原因と「キーを変更」ボタンを出す）
     var failure: String? = nil
@@ -245,7 +235,7 @@ struct BindingRow: View {
         HStack(spacing: 10) {
             ActionIcon(action: binding.action)
             VStack(alignment: .leading, spacing: 2) {
-                Text(binding.action.label(snippets: snippets)).lineLimit(1).truncationMode(.middle)
+                Text(binding.action.label(snippets: snippets, folders: folders)).lineLimit(1).truncationMode(.middle)
                 if let scope = binding.scope.summary {
                     Label(scope, systemImage: binding.scope.mode == .exclude ? "nosign.app" : "app.badge.checkmark")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -387,10 +377,10 @@ struct BindingEditor: View {
             .formStyle(.grouped)
             Divider()
             HStack {
-                if !isNew { Button("削除", role: .destructive, action: onDelete) }
+                if !isNew { Button("削除", role: .destructive) { KeyTeacher.shared.cancel(); onDelete() } }
                 Spacer()
-                Button("キャンセル", action: onCancel).keyboardShortcut(.cancelAction)
-                Button("保存") { onSave(draft.value, approvals.value) }.keyboardShortcut(.defaultAction)
+                Button("キャンセル") { KeyTeacher.shared.cancel(); onCancel() }.keyboardShortcut(.cancelAction)
+                Button("保存") { KeyTeacher.shared.cancel(); onSave(draft.value, approvals.value) }.keyboardShortcut(.defaultAction)
             }
             .padding(16)
         }
@@ -410,7 +400,7 @@ struct BindingEditor: View {
     private var kindBinding: Binding<ShortcutAction.Kind> {
         Binding(
             get: { draft.value.action.kind },
-            set: { k in if k != draft.value.action.kind { draft.value.action = k.defaultAction(snippets: model.snippets) } }
+            set: { k in if k != draft.value.action.kind { draft.value.action = k.defaultAction(snippets: model.snippets, folders: model.settings.snippetFolders) } }
         )
     }
 }
@@ -455,14 +445,27 @@ struct ActionFields: View {
                 Text("https:// の Web ページはそのまま開けます。アプリの URL スキーム（例: obsidian://、slack://、mailto:）は、開くアプリを確認して「このスキームを許可」を押したものだけ開きます。file: やスクリプト（javascript: など）、共有フォルダ（smb: など）は開きません。")
                     .footnote()
             }
-        case .sendKeys(let c):
+        case .sendKeys, .sendKeySequence:
+            let keys = action.sendKeyList ?? []
             Section {
-                LabeledContent("送るキー") {
-                    ShortcutRecorder(combo: Binding(get: { c }, set: { action = .sendKeys($0) }), mode: .send)
-                }
+                KeyStepsEditor(keys: Binding(get: { keys }, set: { action = .sendKeys($0) }))
             } header: { Text("送出") } footer: {
-                Text("前面のアプリへこのキーを送ります（アクセシビリティ権限が必要）。⌘V は手動の貼り付け用に予約しているため送れません。Fn・右⌥ など修飾キー単体も記録できます。")
+                Text("前面のアプリへキーを送ります（アクセシビリティ権限が必要）。「＋ キーを追加」で最大 \(KeySequence.maxKeys) つまで、1 つ目 → 2 つ目 → 3 つ目の順に \(Int(KeySequence.stepInterval * 1000)) ms ずつ間を空けて送ります。各キーは ⌘⇧4・⌃⌥F19 のような同時押しにでき、「選ぶ」から F13〜F20 などキーボードに無いキーも選べます。⌘V は手動の貼り付け用に予約しているため送れません。")
                     .footnote()
+            }
+            if let first = keys.first, keys.count == 1 {
+                Section { TeachKeyRow(combo: first) } header: { Text("相手のアプリに覚えさせる") }
+            }
+        case .openSnippetFolder(let id):
+            Section {
+                Picker("フォルダ", selection: Binding(get: { id }, set: { action = .openSnippetFolder(id: $0) })) {
+                    ForEach(model.settings.snippetFolders) { f in Text(f.title).tag(f.id) }
+                    if !model.settings.snippetFolders.contains(where: { $0.id == id }) {
+                        Text(model.settings.snippetFolders.isEmpty ? "（未選択 — 先に 設定 › スニペット でフォルダを作ってください）" : "（未選択）").tag(id)
+                    }
+                }
+            } footer: {
+                Text("パネルを、このスニペットフォルダのタブで開きます（パネルが開いていればタブだけ切り替えます）。フォルダは 設定 › スニペット で作れます。").footnote()
             }
         case .expandSnippet(let id):
             Section {
@@ -592,15 +595,26 @@ struct VoiceInputFields: View {
                 ForEach(VoiceInputConfig.Method.allCases, id: \.self) { m in Text(m.label).tag(m) }
             }
             if config.sendsKey {
-                LabeledContent("送るキー") {
-                    ShortcutRecorder(combo: $config.key, mode: .send)
+                if config.method == .tap {
+                    KeyStepsEditor(keys: Binding(get: { [config.key] + config.extraKeys },
+                                                 set: { k in
+                                                     config.key = k.first ?? config.key
+                                                     config.extraKeys = Array(k.dropFirst().prefix(KeySequence.maxKeys - 1))
+                                                 }))
+                } else {
+                    LabeledContent("送るキー") {
+                        HStack(spacing: 6) {
+                            ShortcutRecorder(combo: $config.key, mode: .send)
+                            KeyPickerMenu(combo: $config.key)
+                        }
+                    }
                 }
                 HStack(spacing: 6) {
                     Text("よく使うキー:").footnote()
-                    ForEach([KeyCombo.fnKey, KeyCombo(keyCode: KeyCode.rightOption), KeyCombo(keyCode: KeyCode.rightCommand),
+                    ForEach([KeyCombo(keyCode: 0x50), KeyCombo.fnKey, KeyCombo(keyCode: KeyCode.rightOption),
                              KeyCombo(keyCode: KeyCode.space, modifiers: KeyCombo.option),
                              KeyCombo(keyCode: KeyCode.space, modifiers: KeyCombo.control | KeyCombo.option)], id: \.self) { k in
-                        Button(k.displayString) { config.key = k }.controlSize(.small)
+                        Button(VirtualKeys.isVirtual(k.keyCode) ? "\(k.displayString)（仮想）" : k.displayString) { config.key = k }.controlSize(.small)
                     }
                 }
             }
@@ -614,10 +628,19 @@ struct VoiceInputFields: View {
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text("アプリ側の起動キー（Typeless・Aqua Voice は既定で Fn）と、ここの「送るキー」を同じにします。アプリ側が押しっぱなし式なら「ホールド」、押すたびに切り替える式なら「トグル」を選びます。音声入力アプリ以外にも、任意のアプリへキーを送る用途に使えます。")
-                Text("Fn が絵文字ビューアや macOS の音声入力を開いてしまう場合は、システム設定 › キーボード の「🌐キーを押して」を「何もしない」にするか、アプリ側の起動キーを右⌥ や ⌃⌥Space などに変えて、同じキーをここに記録してください。キーの送出にはアクセシビリティ権限が必要です。")
+                Text("Fn が絵文字ビューアや macOS の音声入力を開いてしまう場合は、アプリ側の起動キーを F19 などの仮想キー（キーボードに無いキー）に変え、同じキーをここで選ぶのがおすすめです。下の「3 秒後に送信」で、アプリ側の登録欄に仮想キーを覚えさせられます。キーの送出にはアクセシビリティ権限が必要です。")
             }
             .footnote()
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+
+        if config.sendsKey {
+            Section {
+                TeachKeyRow(combo: config.key, expectedBundleID: config.bundleID.isEmpty ? nil : config.bundleID)
+            } header: { Text("相手のアプリに仮想キーを覚えさせる") } footer: {
+                Text("1. 「3 秒後に送信」を押す　2. \(config.app == .custom || config.app == .macOS ? "相手のアプリ" : config.app.title) の設定のショートカット登録欄をクリックする　3. 3 秒後に Work Keying が \(config.key.displayString) を 1 回だけ送り、アプリ側に登録されます。待っている間・送る瞬間は Work Keying のショートカットを止めるので、設定中に音声入力が始まることはありません（取り消しもできます）。")
+                    .footnote()
+            }
         }
     }
 

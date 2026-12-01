@@ -87,6 +87,7 @@ public struct TriggerGestureMachine: Sendable {
         switch style {
         case .single:
             s.fired = true
+            s.origin = origin
             return [.fire]
         case .longPress:
             s.downAt = now
@@ -99,6 +100,7 @@ public struct TriggerGestureMachine: Sendable {
                 if now >= first, now - first <= TriggerTiming.doubleTapInterval {
                     s.firstTapAt = nil
                     s.fired = true
+                    s.origin = origin // 発動した押下（2回目）の宛先
                     return [.fire]
                 }
                 // 期限を過ぎた1回目（タイマーより先に次の押下が来た）は、上書きせずに先に送り直す
@@ -154,6 +156,13 @@ public struct TriggerGestureMachine: Sendable {
         }
     }
 
+    /// 最後に押した押下の宛先（プロセス ID。分からなければ nil）。長押しは押した時点の宛先を、時間切れで発動するまで保つ
+    /// （v0.5 第2回レビュー 重大1: 押してから発動までの間に前面を切り替えても、切り替え先を宛先にしない）。
+    public func origin(_ id: UUID) -> Int32? {
+        guard let o = states[id]?.origin, o > 0 else { return nil }
+        return o
+    }
+
     /// 待っている判定を捨てる（登録し直す・一時停止するとき）。
     public mutating func reset(_ id: UUID) { states[id] = nil }
     public mutating func resetAll() { states.removeAll() }
@@ -179,6 +188,34 @@ public enum PassThroughPolicy {
     /// 送ってはいけないときは nil。
     public static func target(origin: Int32, currentFront: Int32?) -> Int32? {
         shouldResend(origin: origin, currentFront: currentFront) ? origin : nil
+    }
+}
+
+/// 発動してよいか（v0.5 第2回レビュー 重大1）。
+///
+/// - 単押し（Carbon のホットキー）は押した瞬間に発動するので、範囲だけを確かめる（登録の範囲と同じ前面のアプリで判定する）
+/// - ダブルタップ・長押しは、押下の宛先（origin）が今のキー入力の受け取り先と同じで、今の前面のアプリがルールの範囲に
+///   入っているときだけ発動する（押してから時間切れまでの間に別のアプリへ切り替えたら、切り替え先では発動しない）
+public enum FirePolicy {
+    public enum Decision: Equatable, Sendable {
+        /// 発動する。destination は送出の宛先（複数キーの送出は、この宛先のまま続くときだけ送る）
+        case fire(destination: Int32?)
+        /// 前面のアプリがルールの範囲外になった
+        case outOfScope
+        /// 押下の宛先と今の受け取り先が違う（前面を切り替えた）
+        case destinationChanged
+    }
+
+    public static func decide(style: TriggerStyle, scope: AppScope, origin: Int32?, currentTarget: Int32?,
+                              frontmostBundleID: String?) -> Decision {
+        guard scope.allows(frontmostBundleID: frontmostBundleID) else { return .outOfScope }
+        switch style {
+        case .single:
+            return .fire(destination: currentTarget)
+        case .doubleTap, .longPress:
+            guard let origin, origin > 0, currentTarget == origin else { return .destinationChanged }
+            return .fire(destination: origin)
+        }
     }
 }
 

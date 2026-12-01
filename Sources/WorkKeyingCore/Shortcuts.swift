@@ -196,13 +196,18 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
     case sendKeys(KeyCombo)
     /// 登録したアプリを押すたびに順番に前面へ（v0.4。画面上側中央にアイコンの HUD を出す）
     case cycleApps(CycleAppsConfig)
+    /// 2〜3 個のキーを順番に送る（v0.5。1 個のときは sendKeys を使う。`ShortcutAction.sendKeys(_:)` で作る）
+    case sendKeySequence([KeyCombo])
+    /// パネルを指定したスニペットフォルダのタブで開く（v0.5）
+    case openSnippetFolder(id: UUID)
 
     public enum Kind: String, CaseIterable, Sendable {
-        case showPanel, voiceInput, activateApp, cycleApps, openURL, sendKeys, screenshotToClipboard, toggleDictation, expandSnippet
+        case showPanel, openSnippetFolder, voiceInput, activateApp, cycleApps, openURL, sendKeys, screenshotToClipboard, toggleDictation, expandSnippet
 
         public var label: String {
             switch self {
             case .showPanel: return "クリップボード履歴パネルを開く"
+            case .openSnippetFolder: return "スニペットフォルダを開く"
             case .voiceInput: return "音声入力 / キー送出（Typeless・Aqua Voice など）"
             case .activateApp: return "アプリを起動 / 前面に"
             case .cycleApps: return "アプリをループ切替（巡回）"
@@ -217,6 +222,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         public var symbol: String {
             switch self {
             case .showPanel: return "magnifyingglass"
+            case .openSnippetFolder: return "folder"
             case .voiceInput: return "waveform"
             case .activateApp: return "macwindow"
             case .cycleApps: return "rectangle.2.swap"
@@ -238,12 +244,29 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .expandSnippet: return .expandSnippet
         case .voiceInput: return .voiceInput
         case .openURL: return .openURL
-        case .sendKeys: return .sendKeys
+        case .sendKeys, .sendKeySequence: return .sendKeys
         case .cycleApps: return .cycleApps
+        case .openSnippetFolder: return .openSnippetFolder
         }
     }
 
-    public func label(snippets: [Snippet] = []) -> String {
+    /// 送るキーの並びから作る（1 個なら sendKeys、2〜3 個なら sendKeySequence。4 個目以降は捨てる）。
+    public static func sendKeys(_ keys: [KeyCombo]) -> ShortcutAction {
+        let k = Array(keys.prefix(KeySequence.maxKeys))
+        return k.count <= 1 ? .sendKeys(k.first ?? KeyCombo(keyCode: KeyCode.space)) : .sendKeySequence(k)
+    }
+
+    /// キー送出の操作なら、送るキーの並び（sendKeys は 1 個）
+    public var sendKeyList: [KeyCombo]? {
+        switch self {
+        case .sendKeys(let c): return [c]
+        case .sendKeySequence(let k): return k
+        default: return nil
+        }
+    }
+
+    /// folders を渡すと、スニペットフォルダを開く操作の表示にフォルダ名を入れる（渡さなければ種類の名前だけ）。
+    public func label(snippets: [Snippet] = [], folders: [SnippetFolder]? = nil) -> String {
         switch self {
         case .activateApp(_, let name, _): return "\(name.isEmpty ? "アプリ" : name) を起動 / 前面に"
         case .expandSnippet(let id):
@@ -252,7 +275,11 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .voiceInput(let v): return v.label
         case .openURL(let u): return "URL を開く: \(u.isEmpty ? "（未設定）" : u)"
         case .sendKeys(let c): return "\(c.displayString) を送る"
+        case .sendKeySequence(let k): return "\(KeySequence.display(k)) を順に送る"
         case .cycleApps(let c): return c.label
+        case .openSnippetFolder(let id):
+            guard let folders else { return kind.label }
+            return "スニペットフォルダ「\(folders.first { $0.id == id }?.title ?? "（削除済み）")」を開く"
         default: return kind.label
         }
     }
@@ -261,6 +288,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
 
     private enum CaseKey: String, CodingKey {
         case showPanel, activateApp, screenshotToClipboard, toggleDictation, expandSnippet, voiceInput, openURL, sendKeys, cycleApps
+        case sendKeySequence, openSnippetFolder
     }
     private enum AppKeys: String, CodingKey { case bundleID, name, path }
     private enum SnippetKeys: String, CodingKey { case id }
@@ -291,6 +319,11 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
             self = .sendKeys(try c.nestedContainer(keyedBy: ValueKeys.self, forKey: .sendKeys).decode(KeyCombo.self, forKey: .value))
         case .cycleApps:
             self = .cycleApps(try c.nestedContainer(keyedBy: ValueKeys.self, forKey: .cycleApps).decode(CycleAppsConfig.self, forKey: .value))
+        case .sendKeySequence:
+            self = .sendKeySequence(try c.nestedContainer(keyedBy: ValueKeys.self, forKey: .sendKeySequence).decode([KeyCombo].self, forKey: .value))
+        case .openSnippetFolder:
+            let a = try c.nestedContainer(keyedBy: SnippetKeys.self, forKey: .openSnippetFolder)
+            self = .openSnippetFolder(id: try a.decode(UUID.self, forKey: .id))
         }
     }
 
@@ -320,17 +353,51 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .cycleApps(let cfg):
             var a = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .cycleApps)
             try a.encode(cfg, forKey: .value)
+        case .sendKeySequence(let k):
+            var a = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .sendKeySequence)
+            try a.encode(k, forKey: .value)
+        case .openSnippetFolder(let id):
+            var a = c.nestedContainer(keyedBy: SnippetKeys.self, forKey: .openSnippetFolder)
+            try a.encode(id, forKey: .id)
         }
     }
 
-    /// この操作が送出するキー（ホットキーの再発火・予約キーの判定に使う）。
-    public var sentCombo: KeyCombo? {
+    /// この操作が送出する最初のキー（v0.4 までの判定との互換。新しい判定は sentCombos を使う）。
+    public var sentCombo: KeyCombo? { sentCombos.first }
+
+    /// この操作が送出するキーすべて（ホットキーの再発火・予約キーの判定に使う。v0.5 で最大 3 個）。
+    public var sentCombos: [KeyCombo] {
         switch self {
-        case .sendKeys(let c): return c
-        case .voiceInput(let v): return v.sendsKey ? v.key : nil
-        default: return nil
+        case .sendKeys(let c): return [c]
+        case .sendKeySequence(let k): return k
+        case .voiceInput(let v): return v.sendsKey ? v.keysToSend : []
+        default: return []
         }
     }
+}
+
+public extension ShortcutAction.Kind {
+    /// 「ルールを追加」・操作の選び直しで入れる初期値。スニペットフォルダを開く操作は、フォルダが無ければ未選択
+    /// （どのフォルダも指さない ID。保存前にエラーとして表示し、ほかの操作に置き換えない。v0.5 第1回レビュー 軽微3）。
+    func defaultAction(snippets: [Snippet], folders: [SnippetFolder]) -> ShortcutAction {
+        switch self {
+        case .showPanel: return .showPanel
+        case .openSnippetFolder: return .openSnippetFolder(id: folders.first?.id ?? ShortcutAction.unselectedFolderID)
+        case .voiceInput: return .voiceInput(VoiceApp.typeless.defaultConfig)
+        case .activateApp: return .activateApp(bundleID: "", name: "")
+        case .cycleApps: return .cycleApps(CycleAppsConfig())
+        case .openURL: return .openURL("https://")
+        case .sendKeys: return .sendKeys(KeyCombo(keyCode: 0x15, modifiers: KeyCombo.cmd | KeyCombo.shift))
+        case .screenshotToClipboard: return .screenshotToClipboard
+        case .toggleDictation: return .toggleDictation
+        case .expandSnippet: return snippets.first.map { .expandSnippet(id: $0.id) } ?? .showPanel
+        }
+    }
+}
+
+public extension ShortcutAction {
+    /// フォルダが 1 つも無いときの「未選択」（どのフォルダも指さない固定の ID）
+    static let unselectedFolderID = UUID(uuidString: "00000000-0000-0000-0000-00000000F01D")!
 }
 
 public struct ShortcutBinding: Codable, Identifiable, Hashable, Sendable {
@@ -381,6 +448,15 @@ public struct ShortcutBinding: Codable, Identifiable, Hashable, Sendable {
         if trigger != .single || !scope.isAll { return true }
         if case .cycleApps = action { return true }
         return false
+    }
+
+    /// v0.4 までの版では読めない項目（複数キーの送出・スニペットフォルダを開く）を使っているか（v0.5）。
+    public var usesV05Features: Bool {
+        switch action {
+        case .sendKeySequence, .openSnippetFolder: return true
+        case .voiceInput(let v): return !v.extraKeys.isEmpty
+        default: return false
+        }
     }
 
     /// 今の前面のアプリで、このルールのホットキーを登録するか。

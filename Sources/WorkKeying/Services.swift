@@ -335,6 +335,23 @@ enum KeySender {
         return true
     }
 
+    /// パネルで選んだ項目の貼り付け（⌘V の key-down + key-up。v0.5 Instant Paste）。KeyOutput.pasteFromPanel だけが呼ぶ
+    /// 専用の経路で、利用者が設定する「キー送出」（KeyOutput.sendOnce）からは ⌘V を送れない（予約のまま）。
+    /// 合成の印を付け、Work Keying 自身のイベントタップ（ジェスチャー・カーソル速度・⌘ 空打ち）では取り込まない。
+    fileprivate static func postPaste() -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let src = CGEventSource(stateID: .combinedSessionState)
+        var events: [CGEvent] = []
+        for down in [true, false] {
+            guard let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(InstantPaste.combo.keyCode), keyDown: down) else { return false }
+            e.flags = .maskCommand
+            e.setIntegerValueField(.eventSourceUserData, value: syntheticMark)
+            events.append(e)
+        }
+        for e in events { e.post(tap: .cghidEventTap) }
+        return true
+    }
+
     /// 左 Control を1回押す（「Control キーを2回押す」の1回分。key-down + key-up）。
     fileprivate static func tapDoubleControlKey() -> Bool {
         guard AXIsProcessTrusted() else { return false }
@@ -406,14 +423,138 @@ final class KeyOutput {
         holds.blocksSingleSend(of: key) ? holds.heldKeys.first { $0.keyCode == key.keyCode } : nil
     }
 
-    /// キーを1回押す（key-down + key-up）。
+    /// キーを1回押す（key-down + key-up）。利用者が発動した新しい操作の入口なので、実行中の複数キーの送出（と貼り付けの
+    /// 待ち）の残りを取り消してから送る（v0.5 第2回レビュー 中1: 単発のキーが別のルールの並びの途中に混ざらない）。
     func sendOnce(_ combo: KeyCombo) -> Outcome {
+        sequences.willSend(.newAction)
+        return sendStep(combo)
+    }
+
+    /// 1 個のキーを送る（複数キーの送出の各ステップと sendOnce が使う。取り消しはしない）。
+    /// ⌘V（予約）は、どの割り当てからも送らない（貼り付けは pasteFromPanel の専用の経路だけ）。
+    private func sendStep(_ combo: KeyCombo) -> Outcome {
+        guard ShortcutValidator.sendRejection(combo) == nil else { return .failed }
         if let held = held(sameKeyAs: combo) { return .blocked(held) }
         return KeySender.post(combo: combo) ? .sent : .failed
     }
 
+    /// 複数キーの送出の結果（最後のステップまで見てから知らせる）
+    enum SequenceResult: Equatable {
+        /// すべてのキーを送った
+        case finished
+        /// このキーを送れなかった（残りは送らない）
+        case failed(KeyCombo, Outcome)
+        /// 途中で取り消した（残りは送らない）
+        case cancelled(KeySequenceGate.CancelReason)
+    }
+
+    /// 実行中の複数キーの送出（1 つだけ。新しく始めると前の残りは取り消す）
+    private var sequences = KeySequenceGate()
+
+    /// 2〜3 個のキーを順番に送る（v0.5。第1回レビュー 重大1）。
+    ///
+    /// 送出は従来どおり HID のストリームへ送る（OS・ほかのアプリのグローバルショートカットにも効くように）。そのかわり
+    /// 1 つ目を送る前と、2 つ目以降を送る直前に毎回、次を確かめ、どれかに当たれば残りを送らない:
+    /// - この送出がまだ最新か（新しい送出が始まった・登録を外した・一時停止で cancelSequences が呼ばれた）
+    /// - 一時停止・素通し・学習・キーの記録の間でないか（isBlocked）
+    /// - 元のルールが今も同じ内容で実行できるか（isRuleCurrent。変更・削除・無効化）
+    /// - キー入力の受け取り先が、始めたときのアプリのままか（destination。同じ前面のまま別のアプリの入力欄へ移った場合も含む）
+    /// 各キーは送る直前に、押し続けているキーとの競合も確かめる（sendOnce と同じ規則）。結果は最後に completion で知らせる。
+    ///
+    /// origin を渡すと、それを送り先として固定する（ダブルタップ・長押しの押下の宛先。押してから発動までの間に前面を切り替えて
+    /// いたら、1 つ目を送る前に取り消す。v0.5 第2回レビュー 重大1）。渡さなければ、始めた時点の受け取り先。
+    func sendSequence(_ keys: [KeyCombo], bindingID: UUID, origin: Int32? = nil, isRuleCurrent: @escaping @MainActor () -> Bool,
+                      isBlocked: @escaping @MainActor () -> Bool, destination: @escaping @MainActor () -> Int32?,
+                      completion: @escaping @MainActor (SequenceResult) -> Void) {
+        let keys = Array(keys.prefix(KeySequence.maxKeys))
+        guard !keys.isEmpty else { completion(.failed(KeyCombo(keyCode: KeyCode.space), .failed)); return }
+        let run = sequences.begin(bindingID: bindingID, destination: origin.flatMap { $0 > 0 ? $0 : nil } ?? destination())
+        step(0, keys, run: run, isRuleCurrent: isRuleCurrent, isBlocked: isBlocked, destination: destination, completion: completion)
+    }
+
+    private func step(_ i: Int, _ keys: [KeyCombo], run: KeySequenceGate.Run, isRuleCurrent: @escaping @MainActor () -> Bool,
+                      isBlocked: @escaping @MainActor () -> Bool, destination: @escaping @MainActor () -> Int32?,
+                      completion: @escaping @MainActor (SequenceResult) -> Void) {
+        if case .cancel(let reason) = sequences.check(run, blocked: isBlocked(), ruleCurrent: isRuleCurrent(), destination: destination()) {
+            sequences.finish(run)
+            completion(.cancelled(reason))
+            return
+        }
+        sequences.willSend(.step)
+        let o = sendStep(keys[i])
+        guard o == .sent else {
+            sequences.finish(run)
+            completion(.failed(keys[i], o))
+            return
+        }
+        guard i + 1 < keys.count else {
+            sequences.finish(run)
+            completion(.finished)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + KeySequence.stepInterval) {
+            MainActor.assumeIsolated {
+                KeyOutput.shared.step(i + 1, keys, run: run, isRuleCurrent: isRuleCurrent, isBlocked: isBlocked,
+                                      destination: destination, completion: completion)
+            }
+        }
+    }
+
+    /// 実行中の複数キーの送出の残り（と貼り付けの待ち）を取り消す（新しい操作を始める・ホットキーの登録を外す・一時停止・
+    /// 素通し・終了）。
+    func cancelSequences() { sequences.cancelAll() }
+
+    // MARK: 選んだら即ペースト（v0.5 Instant Paste）
+
+    enum PasteResult: Equatable {
+        case pasted
+        case copyOnly(InstantPaste.Fallback)
+    }
+
+    /// 貼り付けの待ちを複数キーの送出と同じ枠で扱うための ID（新しい送出・取り消しで、待っている貼り付けも取り消す）
+    private static let pasteRunID = UUID()
+
+    /// パネルで選んだ項目をクリップボードへ書いた後に、元のアプリへ ⌘V を送る（利用者がパネルで明示的に選んだときだけ）。
+    ///
+    /// 少し待ってから（パネルを閉じてキー入力が元のアプリへ戻るまで）、送る直前に snapshot で今の状態を読み、
+    /// InstantPaste.decide が貼り付けてよいと決めたときだけ送る。待っている間に新しい操作・一時停止などで取り消されたら送らない。
+    func pasteFromPanel(snapshot: @escaping @MainActor () -> InstantPaste.Snapshot,
+                        completion: @escaping @MainActor (PasteResult) -> Void) {
+        let run = sequences.begin(bindingID: Self.pasteRunID, destination: nil) // 前の送出の残りは取り消す（中1）
+        DispatchQueue.main.asyncAfter(deadline: .now() + InstantPaste.initialDelay) {
+            MainActor.assumeIsolated { KeyOutput.shared.pasteAttempt(0, run: run, snapshot: snapshot, completion: completion) }
+        }
+    }
+
+    private func pasteAttempt(_ attempt: Int, run: KeySequenceGate.Run, snapshot: @escaping @MainActor () -> InstantPaste.Snapshot,
+                              completion: @escaping @MainActor (PasteResult) -> Void) {
+        guard sequences.isCurrent(run) else { completion(.copyOnly(.superseded)); return }
+        switch InstantPaste.decide(snapshot(), attempt: attempt) {
+        case .wait:
+            DispatchQueue.main.asyncAfter(deadline: .now() + InstantPaste.retryInterval) {
+                MainActor.assumeIsolated {
+                    KeyOutput.shared.pasteAttempt(attempt + 1, run: run, snapshot: snapshot, completion: completion)
+                }
+            }
+        case .copyOnly(let reason):
+            sequences.finish(run)
+            completion(.copyOnly(reason))
+        case .paste:
+            sequences.finish(run)
+            // 同じキー（V）を押し続けている割り当てがあれば送らない（sendOnce と同じ規則）
+            guard held(sameKeyAs: InstantPaste.combo) == nil, KeySender.postPaste() else {
+                completion(.copyOnly(.sendFailed))
+                return
+            }
+            completion(.pasted)
+        }
+    }
+
     /// キーを1回押す（key-down + key-up）を、指定したプロセスにだけ届ける（単押しの送り直し）。
+    /// 新しい操作として、実行中の複数キーの送出の残りは取り消す（中1）。
     func sendOnce(_ combo: KeyCombo, toPid pid: pid_t) -> Outcome {
+        sequences.willSend(.newAction)
+        guard ShortcutValidator.sendRejection(combo) == nil else { return .failed }
         if let held = held(sameKeyAs: combo) { return .blocked(held) }
         return KeySender.post(combo: combo, toPid: pid) ? .sent : .failed
     }
@@ -421,6 +562,7 @@ final class KeyOutput {
     /// 「Control キーを2回押す」を送る。2回目は少し後に送るので、送る時点でもう一度確かめる
     /// （その間に左 Control のホールドが始まっていたら、2回目は送らない）。
     func doubleControl() -> Outcome {
+        sequences.willSend(.newAction) // 新しい操作（中1）
         let first = tapDoubleControlKey()
         guard first == .sent else { return first }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleControlInterval) {
@@ -436,6 +578,7 @@ final class KeyOutput {
 
     /// owner（割り当て）が key を押し続ける。release(owner:) か上限時間で離す。
     func hold(_ key: KeyCombo, owner: UUID) -> Outcome {
+        sequences.willSend(.newAction) // 新しい操作（中1。離す処理は取り消さない）
         release(owner: owner)
         switch holds.press(owner: owner, key: key) {
         case .conflict(let held):
@@ -464,6 +607,7 @@ final class KeyOutput {
 
     /// 押し続けているキーをすべて離す（ホットキーを登録し直す・一時停止する・終了するとき）。
     func releaseAll() {
+        sequences.cancelAll() // 複数キーの送出の残りも送らない（v0.5 第1回レビュー 重大1）
         for (_, w) in holdTimers { w.cancel() }
         holdTimers.removeAll()
         for key in holds.releaseAll() { sendUp(key) }
@@ -494,13 +638,47 @@ final class KeyOutput {
 
 // MARK: - クリップボードへコピー
 
-/// 履歴・スニペットを選んだときの処理。クリップボードへコピーするだけで、⌘V は送らない（自動ペーストは v0.1 の範囲外）。
+/// パネルを開く直前の貼り付け先（v0.5 Instant Paste）。開いた時点の前面のアプリと、そのアプリでフォーカスのあるウィンドウ。
+@MainActor
+struct PanelPasteTarget {
+    let origin: InstantPaste.Origin?
+    /// フォーカスのあるウィンドウ（アクセシビリティで取れたときだけ）。貼る直前に同じウィンドウかを確かめる
+    let focusedWindow: AXUIElement?
+
+    /// 今の前面のアプリを記録する（パネルを開く直前に呼ぶ。パネルは前面を奪わないので、開いた後でも同じ値になる）。
+    static func capture() -> PanelPasteTarget {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return PanelPasteTarget(origin: nil, focusedWindow: nil) }
+        let origin = InstantPaste.Origin(pid: app.processIdentifier, bundleID: app.bundleIdentifier, name: app.localizedName)
+        return PanelPasteTarget(origin: origin, focusedWindow: Self.focusedWindow(pid: app.processIdentifier))
+    }
+
+    /// そのアプリのフォーカスのあるウィンドウ（応答の遅いアプリで待たないよう、短い時間上限で問い合わせる）。
+    static func focusedWindow(pid: pid_t) -> AXUIElement? {
+        guard pid > 0, AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement) // 型は上で確かめた
+    }
+
+    /// 開いたときのウィンドウと同じか（どちらかが取れないときは、アプリとフォーカスの照合に任せて true）。
+    func focusedWindowUnchanged() -> Bool {
+        guard let before = focusedWindow, let pid = origin?.pid, let now = Self.focusedWindow(pid: pid) else { return true }
+        return CFEqual(before, now)
+    }
+}
+
+/// 履歴・スニペットを選んだときの処理。クリップボードへコピーし、パネルから自動ペーストを頼まれたときだけ、続けて元のアプリへ
+/// ⌘V を送る（v0.5 Instant Paste。送る前の確認は Core の InstantPaste、送出は KeyOutput.pasteFromPanel の専用の経路）。
+/// 自分の書き込みには内部の印を付けるので、貼り付けたスニペットが履歴に重複して積まれることはない（ClipboardMonitor が読み飛ばす）。
 ///
 /// 1. 画像はファイルをバックグラウンドで読む（選んだ時点の世代を基準にし、待つ間の新しいコピーは上書きしない）
 /// 2. スニペットは ClipboardCopier.prepare — 除外判定と本文を同じ世代・監視と同じ手掛かり・共有の機密判定で読む（機密なら中止）。
 ///    `{{clipboard}}` を使うスニペットは、機密の判定（メインスレッド）→ 本文の取得（読み取り用のキュー）→ 展開と書き込み
 ///    （メインスレッド）の順に行い、本文の取得でメインスレッドを待たせない（大きな本文・応答の遅い提供元。v0.3 第3回レビュー 中3）
-/// 3. 1回だけ書く。元の内容の保存・復元はしない（貼り付けはユーザーが ⌘V で行う）
+/// 3. 1回だけ書く。元の内容の保存・復元はしない（貼り付けた後もクリップボードには選んだ内容が残る）
 @MainActor
 final class CopyService {
     private let model: AppModel
@@ -516,7 +694,7 @@ final class CopyService {
         self.monitor = monitor
     }
 
-    func copy(_ entry: PanelEntry, transform: TextTransform = .none) {
+    func copy(_ entry: PanelEntry, transform: TextTransform = .none, paste: PanelPasteTarget? = nil) {
         // 前のスニペットがクリップボードの本文を読んでいる間は、NSPasteboard に触れずに断る
         guard !monitor.isLendingPasteboard else {
             Toast.show("前のスニペットがクリップボードを読み取り中です。少し待ってから、もう一度試してください", symbol: "hourglass")
@@ -532,7 +710,7 @@ final class CopyService {
                 return
             }
             guard case .snippet(let snippet) = content, snippet.usesClipboard else {
-                self.finish(content, fetched: nil, baseline: touchID == nil ? nil : baseline, touchID: touchID, transform: transform)
+                self.finish(content, fetched: nil, baseline: touchID == nil ? nil : baseline, touchID: touchID, transform: transform, paste: paste)
                 return
             }
             // {{clipboard}}: 1/3 本文を読まずに、機密でないことだけを確かめる
@@ -551,7 +729,8 @@ final class CopyService {
                         MainActor.assumeIsolated {
                             monitor.reclaimPasteboard()
                             // 3/3 今の世代をもう一度判定し、取得した世代と同じときだけ展開して書く
-                            self.finish(content, fetched: fetched, baseline: nil, touchID: nil, transform: transform)
+                            guard self.token.isCurrent(op) else { return } // 待っている間に次の項目を選んだ
+                            self.finish(content, fetched: fetched, baseline: nil, touchID: nil, transform: transform, paste: paste)
                         }
                     }
                 }
@@ -560,7 +739,8 @@ final class CopyService {
     }
 
     /// 準備（機密の判定・展開）をして、1回だけ書く。
-    private func finish(_ content: CopyContent, fetched: ClipboardTextFetch?, baseline: Int?, touchID: UUID?, transform: TextTransform) {
+    private func finish(_ content: CopyContent, fetched: ClipboardTextFetch?, baseline: Int?, touchID: UUID?, transform: TextTransform,
+                        paste: PanelPasteTarget?) {
         let prep = copier.prepare(
             content,
             baselineChangeCount: baseline,
@@ -578,7 +758,23 @@ final class CopyService {
         case .copied(let gen):
             monitor.skipOwnChange(gen)
             if let touchID { model.touch(touchID) }
-            HUD.success(touchID == nil ? "スニペットをコピーしました" : transform.doneMessage, symbol: "doc.on.clipboard.fill")
+            let copied = touchID == nil ? "スニペットをコピーしました" : transform.doneMessage
+            guard let paste else {
+                HUD.success(copied, symbol: "doc.on.clipboard.fill")
+                return
+            }
+            let pasted = touchID == nil ? "スニペットを貼り付けました" : transform.pastedMessage
+            KeyOutput.shared.pasteFromPanel(snapshot: { Self.pasteSnapshot(paste, writtenChangeCount: gen) }) { result in
+                switch result {
+                case .pasted: HUD.success(pasted, symbol: "doc.on.clipboard.fill")
+                case .copyOnly(let reason):
+                    if let message = reason.message {
+                        Toast.show(message, symbol: "doc.on.clipboard")
+                    } else {
+                        HUD.success(copied, symbol: "doc.on.clipboard.fill")
+                    }
+                }
+            }
         case .clipboardChanged:
             Toast.show("読み込み中に新しいコピーがあったため中止しました", symbol: "exclamationmark.triangle.fill")
         case .superseded:
@@ -586,6 +782,24 @@ final class CopyService {
         case .failed:
             Toast.show("クリップボードへのコピーに失敗しました", symbol: "exclamationmark.triangle.fill")
         }
+    }
+
+    /// 貼り付ける直前の状態（Core の InstantPaste.decide に渡す）。
+    private static func pasteSnapshot(_ target: PanelPasteTarget, writtenChangeCount gen: Int) -> InstantPaste.Snapshot {
+        let app = target.origin.flatMap { NSRunningApplication(processIdentifier: $0.pid) }
+        return InstantPaste.Snapshot(
+            origin: target.origin,
+            originRunning: app.map { !$0.isTerminated } ?? false,
+            originBundleIDNow: app?.bundleIdentifier,
+            frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            focusedPID: FocusedApp.pid(),
+            ownPID: ProcessInfo.processInfo.processIdentifier,
+            ownWindowIsKey: NSApp.keyWindow != nil,
+            accessibilityTrusted: Permissions.accessibilityTrusted,
+            blocked: HotKeyCenter.shared.isBlocked,
+            clipboardUnchanged: SystemPasteboard.shared.changeCount == gen,
+            focusedWindowUnchanged: target.focusedWindowUnchanged()
+        )
     }
 
     /// スニペットをショートカットから直接コピーする（パネルなし）。
@@ -675,14 +889,22 @@ final class HotKeyCenter: ObservableObject {
 
     static let shared = HotKeyCenter()
 
-    /// キーを取り込まない状態か（録音中・一時停止中・素通し中）
-    var isBlocked: Bool { isSuspended || isPaused || isPassThrough }
+    /// 相手のアプリに仮想キーを覚えさせている（「3 秒後に送信」の待ち時間と送った直後。v0.5）
+    private(set) var isTeaching = false
 
-    /// このルールを今も実行してよいか（取り込みを止めていない・今の設定に同じ内容で残っていて実行できる）。
-    /// 押下・タイマーが届いた時点で確かめ、無効化・削除・変更された古いルールでは発動しない（v0.4 第2回レビュー 中2）。
+    /// キーを取り込まない状態か（録音中・一時停止中・素通し中・相手のアプリにキーを覚えさせている間）
+    var isBlocked: Bool { isSuspended || isPaused || isPassThrough || isTeaching }
+
+    /// 利用者が止めている状態か（録音中・一時停止中・素通し中）。学習送信そのものが止めている状態（isTeaching）は含めない
+    /// （学習送信の開始・発火の確認に使う。v0.5 第2回レビュー 中2）。
+    var isStopped: Bool { isSuspended || isPaused || isPassThrough }
+
+    /// このルールを今も実行してよいか（取り込みを止めていない・今の設定に同じ内容で残っていて実行できる・今の前面のアプリが
+    /// ルールの範囲に入っている）。押下・タイマーが届いた時点と、複数キーの各ステップの前に確かめ、無効化・削除・変更された
+    /// 古いルール（v0.4 第2回レビュー 中2）や、範囲外のアプリへ切り替えた後（v0.5 第2回レビュー 重大1）では実行しない。
     func isCurrent(_ b: ShortcutBinding) -> Bool {
         guard !isBlocked, let lastSettings else { return false }
-        return b.isStillCurrent(in: lastSettings, snippetIDs: lastSnippetIDs)
+        return b.isStillCurrent(in: lastSettings, snippetIDs: lastSnippetIDs) && b.scope.allows(frontmostBundleID: frontmost().bundleID)
     }
 
     /// 問題（予約キー・合成キーとの衝突・重複・危険な URL など）のある割り当ては登録しない（ShortcutValidator.isRunnable）。
@@ -750,6 +972,7 @@ final class HotKeyCenter: ObservableObject {
 
     /// 一時停止する（すべてのホットキーを外し、押し続けているキーを離す）・再開する（最後の設定で登録し直す）。
     func setPaused(_ paused: Bool) {
+        if paused { KeyTeacher.shared.cancel() } // 学習送信も取り消す（v0.5 第1回レビュー 中1）
         guard paused != isPaused else { return }
         isPaused = paused
         blockedChanged()
@@ -757,13 +980,23 @@ final class HotKeyCenter: ObservableObject {
 
     /// 素通しにする（すべてのショートカットを外し、キーを前面のアプリへそのまま届ける）・やめる。
     func setPassThrough(_ on: Bool) {
+        if on { KeyTeacher.shared.cancel() }
         guard on != isPassThrough else { return }
         isPassThrough = on
         blockedChanged()
     }
 
+    /// 相手のアプリにキーを覚えさせている間は、すべてのショートカットを外す（送った仮想キー・設定中に押したキーで
+    /// Work Keying のルールが動き、音声入力などが始まらないように。v0.5）。
+    func setTeaching(_ on: Bool) {
+        guard on != isTeaching else { return }
+        isTeaching = on
+        blockedChanged()
+    }
+
     /// 設定画面でキーを記録している間は、すべてのショートカットを外す。
     func suspend() {
+        KeyTeacher.shared.cancel() // キーの記録を始めたら学習送信も取り消す（v0.5 第2回レビュー 中2）
         guard !isSuspended else { return }
         isSuspended = true
         blockedChanged()

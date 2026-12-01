@@ -10,8 +10,9 @@ import Foundation
 public struct SettingsExport: Codable, Equatable, Sendable {
     public static let formatID = "work-keying.settings-export"
     /// 2 は v0.4 の項目（押し方・アプリの範囲・アプリの巡回）を使うルールを含むファイル（v0.3 までの版では読まない）。
-    /// v0.4 の項目を使っていなければ 1 で書く（v0.3 でも読める）。
-    public static let currentFormatVersion = 2
+    /// 3 は v0.5 の項目（複数キーの送出・スニペットフォルダを開く操作）を使うルールを含むファイル（v0.4 までの版では読まない）。
+    /// 使っていない項目の分だけ低い番号で書く（スニペットフォルダだけなら v0.4 でも読める。フォルダの分けは無視される）。
+    public static let currentFormatVersion = 3
     public static let baseFormatVersion = 1
 
     public var format: String
@@ -21,14 +22,17 @@ public struct SettingsExport: Codable, Equatable, Sendable {
     public var exportedAt: Date
     public var bindings: [ShortcutBinding]
     public var snippets: [Snippet]
+    /// スニペットフォルダ（v0.5。v0.4 までのファイルには無く nil）
+    public var snippetFolders: [SnippetFolder]?
 
-    public init(appVersion: String, exportedAt: Date, bindings: [ShortcutBinding], snippets: [Snippet]) {
+    public init(appVersion: String, exportedAt: Date, bindings: [ShortcutBinding], snippets: [Snippet], snippetFolders: [SnippetFolder]? = nil) {
         format = Self.formatID
-        formatVersion = bindings.contains(where: \.usesV04Features) ? Self.currentFormatVersion : Self.baseFormatVersion
+        formatVersion = bindings.contains(where: \.usesV05Features) ? 3 : bindings.contains(where: \.usesV04Features) ? 2 : Self.baseFormatVersion
         self.appVersion = appVersion
         self.exportedAt = exportedAt
         self.bindings = bindings
         self.snippets = snippets
+        self.snippetFolders = snippetFolders
     }
 }
 
@@ -67,7 +71,7 @@ public enum SettingsTransfer {
             }
             return b
         }
-        let e = SettingsExport(appVersion: appVersion, exportedAt: now, bindings: bindings, snippets: snippets)
+        let e = SettingsExport(appVersion: appVersion, exportedAt: now, bindings: bindings, snippets: snippets, snippetFolders: settings.snippetFolders)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         enc.dateEncodingStrategy = .iso8601
@@ -238,6 +242,7 @@ public enum SettingsTransfer {
         guard let e = try? dec.decode(SettingsExport.self, from: data) else { return .failure(.invalidContent) }
         guard e.bindings.count <= maxBindings else { return .failure(.tooManyBindings) }
         guard e.snippets.count <= maxSnippets else { return .failure(.tooManySnippets) }
+        if (e.snippetFolders?.count ?? 0) > SnippetLibrary.maxFolders { return .failure(.fieldTooLong("スニペットフォルダ（\(SnippetLibrary.maxFolders) 個まで）")) }
         if let f = firstTooLongField(e) { return .failure(.fieldTooLong(f)) }
         return .success(e)
     }
@@ -329,7 +334,7 @@ public enum SettingsTransfer {
             if !unapprovedSchemes.isEmpty {
                 n.append("独自スキーム（\(unapprovedSchemes.map { $0 + ":" }.joined(separator: "、"))）はこのマシンで未許可です。許可するまで開きません")
             }
-            if disabledMissingSnippets > 0 { n.append("対象のスニペットが無いルール \(disabledMissingSnippets) 件は無効にして取り込みます") }
+            if disabledMissingSnippets > 0 { n.append("対象のスニペット・フォルダが無いルール \(disabledMissingSnippets) 件は無効にして取り込みます") }
             if clearedAppPaths > 0 { n.append("アプリの場所の指定 \(clearedAppPaths) 件は取り込まず、Bundle ID・アプリ名で探します") }
             return n
         }
@@ -341,6 +346,15 @@ public enum SettingsTransfer {
         /// 取り込んだ後のスニペット（今のスニペットを含む全体）
         public var snippets: [Snippet]
         public var report: ImportReport
+        /// 取り込んだ後のスニペットフォルダ（v0.5）
+        public var snippetFolders: [SnippetFolder]
+
+        public init(bindings: [ShortcutBinding], snippets: [Snippet], report: ImportReport, snippetFolders: [SnippetFolder]) {
+            self.bindings = bindings
+            self.snippets = snippets
+            self.report = report
+            self.snippetFolders = snippetFolders
+        }
     }
 
     /// 検証済みの内容を、今の設定にどう取り込むかを決める（今の設定はまだ変えない）。
@@ -353,6 +367,11 @@ public enum SettingsTransfer {
     public static func plan(_ e: SettingsExport, current settings: AppSettings, currentSnippets: [Snippet], mode: ImportMode) -> ImportPlan {
         var report = ImportReport()
 
+        // スニペットフォルダ（v0.5）: 追加のときは同じ名前の今のフォルダに合わせる。ファイルに無い（v0.4 まで）なら、
+        // 今のフォルダのまま（取り込んだスニペットは未分類）
+        var folders = mode == .merge || e.snippetFolders == nil ? settings.snippetFolders : []
+        let folderRemap = SnippetTransfer.mergeFolders(e.snippetFolders ?? [], into: &folders)
+
         // スニペット: ファイルの中・今の設定（追加のとき）と ID が重なれば振り直す
         var usedSnippetIDs = mode == .merge ? Set(currentSnippets.map(\.id)) : []
         var remap: [UUID: UUID] = [:]
@@ -363,6 +382,7 @@ public enum SettingsTransfer {
             usedSnippetIDs.insert(s.id)
             if remap[original] == nil { remap[original] = s.id }
             s.tags = Snippet.normalizedTags(s.tags)
+            s.folderID = s.folderID.flatMap { folderRemap[$0] }
             imported.append(s)
         }
         let finalSnippets = (mode == .merge ? currentSnippets : []) + imported
@@ -374,7 +394,7 @@ public enum SettingsTransfer {
         var usedCombos = Set(base.map(\.combo))
         var bindings = base
         for var b in e.bindings {
-            if ShortcutValidator.isReserved(b.combo) || b.action.sentCombo.map(ShortcutValidator.isReserved) == true {
+            if ShortcutValidator.isReserved(b.combo) || b.action.sentCombos.contains(where: ShortcutValidator.isReserved) {
                 report.skippedReserved += 1
                 continue
             }
@@ -426,6 +446,13 @@ public enum SettingsTransfer {
                     b.enabled = false
                     report.disabledMissingSnippets += 1
                 }
+            case .openSnippetFolder(let id):
+                let target = folderRemap[id] ?? id
+                b.action = .openSnippetFolder(id: target)
+                if !folders.contains(where: { $0.id == target }) {
+                    b.enabled = false
+                    report.disabledMissingSnippets += 1
+                }
             default: break
             }
             usedBindingIDs.insert(b.id)
@@ -433,12 +460,13 @@ public enum SettingsTransfer {
             bindings.append(b)
             report.importedBindings += 1
         }
-        return ImportPlan(bindings: bindings, snippets: finalSnippets, report: report)
+        return ImportPlan(bindings: bindings, snippets: finalSnippets, report: report, snippetFolders: folders)
     }
 
     /// 取り込みを設定に反映する。URL スキームの許可・ほかの設定は変えない。
     public static func apply(_ plan: ImportPlan, to settings: inout AppSettings, snippets: inout [Snippet]) {
         settings.bindings = plan.bindings
+        settings.snippetFolders = plan.snippetFolders
         snippets = plan.snippets
     }
 }

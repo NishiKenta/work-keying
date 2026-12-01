@@ -52,7 +52,8 @@ final class CursorSpeedTap: ObservableObject {
             // 止めた押下の離脱を待っている間はタップを残し、離脱だけが前面のアプリへ届くのを防ぐ（v0.4 第2回レビュー 中4）。
             // 新しい押下は取り込まない
             engine.update(rules: [], keyCapture: false)
-            if deferredStop.request(hasCapturedKeys: engine.hasCaptured) { stop() }
+            // 離脱を取りこぼして物理的には離されているキーは、待たずに解く（v0.5 第1回レビュー 中5）
+            if deferredStop.request(hasCapturedKeys: !engine.releaseStaleCaptures()) { stop() }
             return true
         }
         deferredStop.cancel()
@@ -71,6 +72,9 @@ final class CursorSpeedTap: ObservableObject {
         isRunning = true
         return true
     }
+
+    /// 設定画面のテスト表示（押している扱いのキー・倍率を掛けたイベントの数・最後に見たキー）。動いていなければ nil
+    var diagnostics: CursorSpeedEngine.Snapshot? { isRunning ? engine.snapshot() : nil }
 
     /// 修飾キー以外のトリガーキーを止めるか（素通し・キーの記録の間は止めない）。
     func setKeyCapture(_ on: Bool) { engine.setKeyCapture(on) }
@@ -114,8 +118,12 @@ final class CursorSpeedEngine: @unchecked Sendable {
     /// 修飾キー以外のトリガーキーで、押下を止めたもの（その離脱だけを止める）
     private var captured = KeyCaptureState<UInt32>()
     private var lastActive: Double?
-    /// この押下中に前回カーソルを置いた位置
-    private var lastTarget: CGPoint?
+    /// この押下中のカーソルの位置の追跡（v0.5）
+    private var tracker = CursorBoostTracker()
+    /// 倍率を掛けた移動のイベントの数（設定画面のテスト表示用）
+    private var boostedEvents = 0
+    /// 最後に見たキー（修飾キーの flagsChanged・キーの押下。設定画面のテスト表示用）
+    private var lastSeenKey: UInt32?
     private var lastReconcile: TimeInterval = 0
     /// ワープに失敗したら、この押下の間はワープしない（イベントの位置だけ変える）
     private var warpFailed = false
@@ -137,7 +145,7 @@ final class CursorSpeedEngine: @unchecked Sendable {
         rules = new
         keyCapture = capture
         state.reset() // ルールが変わったら押している扱いを捨てる（止めた押下の離脱は captured で止め続ける）
-        lastTarget = nil
+        tracker.rebase()
         lock.unlock()
     }
 
@@ -147,17 +155,33 @@ final class CursorSpeedEngine: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// ディスプレイが変わったら、追跡を捨てて測り直す（v0.5 第1回レビュー 中3）
     func update(displays new: [CGRect]) {
         lock.lock()
         displays = new
+        tracker.reset()
         lock.unlock()
+    }
+
+    /// 押下を止めたキーのうち、物理的にもう離されているもの（離脱を取りこぼした）の取り込みを解く。止めているキーが
+    /// 残っていなければ true（停止を待っている apply が、すぐ止められる。v0.5 第1回レビュー 中5）。
+    func releaseStaleCaptures() -> Bool {
+        lock.lock()
+        let codes = captured.codes
+        lock.unlock()
+        let down = Set(codes.filter(Self.isPhysicallyDown))
+        lock.lock()
+        defer { lock.unlock() }
+        captured.forget { !down.contains($0) }
+        state.reconcile { down.contains($0) || !codes.contains($0) }
+        return captured.isEmpty
     }
 
     func resetAll() {
         lock.lock()
         state.reset()
         _ = captured.reset()
-        lastTarget = nil
+        tracker.reset()
         let changed = lastActive != nil
         lastActive = nil
         lock.unlock()
@@ -167,10 +191,10 @@ final class CursorSpeedEngine: @unchecked Sendable {
     /// 今効いている倍率を更新し、変わったら知らせる値を返す（ロックの中で呼ぶ）
     private func refreshActiveLocked() -> Double?? {
         let m = state.activeRule(in: rules)?.multiplier
-        if m == nil { lastTarget = nil; warpFailed = false }
+        if m == nil { warpFailed = false }
         guard m != lastActive else { return nil }
         lastActive = m
-        lastTarget = nil
+        tracker.rebase() // 押し始め・離した・倍率が変わった（最後のカーソルの位置を次の基準に）
         return .some(m)
     }
 
@@ -190,10 +214,19 @@ final class CursorSpeedEngine: @unchecked Sendable {
             if let onIdle { DispatchQueue.global().async { onIdle() } }
             return true
         case .flagsChanged:
+            // Work Keying が送った修飾キー（音声入力のホールドの右⌥ など）は、トリガーの押下・離脱として扱わない
+            // （v0.5 第1回レビュー 中4。通常のキーと同じく合成の印で除く）
+            if event.getIntegerValueField(.eventSourceUserData) == KeySender.syntheticMark { return true }
             let code = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
+            // 押下が HID の状態にも出ているか（出ていなければ、リマップツールなどがセッションの段階で送った修飾キー。
+            // 取りこぼしの確認を HID ではなくセッションのフラグで行う。v0.5 第2回レビュー 中3）。照会はロックの外で
+            let hidBacked = Self.isPhysicallyDown(code)
             lock.lock()
+            // 左右のビットがあればそれで、無ければ（左右不明）このキーの変化として押した / 離したを切り替える
+            let down = ModifierKeyState.afterFlagsChanged(code, flags: event.flags.rawValue, wasDown: state.pressed.contains(code))
+            if down { lastSeenKey = code }
             if rules.contains(where: { $0.keyCode == code }) {
-                state.modifier(code, isDown: Self.isModifierDown(code, flags: event.flags))
+                state.modifier(code, isDown: down, hidBacked: hidBacked)
                 notify = refreshActiveLocked()
             }
             lock.unlock()
@@ -204,6 +237,7 @@ final class CursorSpeedEngine: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             if type == .keyDown {
+                lastSeenKey = code
                 let mods = KeyEventFlags.carbonModifiers(cgFlags: event.flags.rawValue)
                 // 修飾キーなしの最初の押下だけ取り込む（⌥Space など修飾キー付き・押しっぱなしの繰り返しは通す）
                 let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
@@ -219,6 +253,8 @@ final class CursorSpeedEngine: @unchecked Sendable {
             } else {
                 switch captured.keyUp(code) {
                 case .pass: return true
+                // 取りこぼしとして取り込みを解いた押下の、遅れて届いた本来の離脱（押下を通していないので止める。第2回レビュー 中4）
+                case .staleRelease: return false
                 case .released:
                     state.keyUp(code)
                     notify = refreshActiveLocked()
@@ -229,45 +265,59 @@ final class CursorSpeedEngine: @unchecked Sendable {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let now = ProcessInfo.processInfo.systemUptime
             lock.lock()
-            guard !state.pressed.isEmpty else { lock.unlock(); return true }
-            let pressed = state.pressed
+            // 押していない間は位置を観測するだけ（押し始めの基準。v0.5 第1回レビュー 中3）
+            guard !state.pressed.isEmpty || !captured.isEmpty else {
+                tracker.observe(event.location)
+                lock.unlock()
+                return true
+            }
+            let sessionCodes = state.sessionOnly
+            let checkCodes = Set(state.pressed + captured.codes).subtracting(sessionCodes)
             let needsCheck = now - lastReconcile >= Self.reconcileInterval
             lock.unlock()
-            // key-up を取りこぼしていたら通常の速さに戻す（物理キーの照会はロックの外で、50ms ごと）
-            var stillDown: Set<UInt32>?
-            if needsCheck {
-                stillDown = Set(pressed.filter { code in
-                    code == KeyCode.fn ? CGEventSource.flagsState(.hidSystemState).contains(.maskSecondaryFn)
-                                       : CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code))
-                })
-            }
+            // key-up を取りこぼしていたら通常の速さに戻し、キーの取り込みも解く（物理キーの照会はロックの外で、50ms ごと）。
+            // セッションの段階だけで押された修飾キーは、HID ではなくセッションのフラグで確かめる（第2回レビュー 中3）
+            let stillDown: Set<UInt32>? = needsCheck ? Set(checkCodes.filter(Self.isPhysicallyDown)) : nil
+            let sessionDown: Set<UInt32>? = needsCheck ? Set(sessionCodes.filter(Self.isSessionDown)) : nil
             lock.lock()
-            if let stillDown {
+            if let stillDown, let sessionDown {
                 lastReconcile = now
-                state.reconcile { stillDown.contains($0) }
+                state.reconcile(hidDown: { stillDown.contains($0) }, sessionDown: { sessionDown.contains($0) })
+                let freed = captured.forget { !stillDown.contains($0) }
+                if !freed.isEmpty, captured.isEmpty, let onIdle { DispatchQueue.global().async { onIdle() } }
                 notify = refreshActiveLocked()
             }
-            guard let rule = state.activeRule(in: rules) else { lock.unlock(); return true }
+            guard let rule = state.activeRule(in: rules) else {
+                tracker.observe(event.location)
+                lock.unlock()
+                return true
+            }
             let delta = CGVector(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: event.getDoubleValueField(.mouseEventDeltaY))
             let location = event.location
-            let target = CursorMath.target(previous: lastTarget, location: location, delta: delta, multiplier: rule.multiplier, displays: displays)
             // ワープに失敗した押下の間は調整しない（画面のカーソルとアプリが受け取る位置をずらさない）
-            let adjust = !warpFailed && target != location
-            lastTarget = adjust ? target : (warpFailed ? nil : location)
+            let target = warpFailed ? nil : tracker.next(location: location, delta: delta, multiplier: rule.multiplier, displays: displays)
+            let applied = tracker.lastApplied
             lock.unlock()
-            guard adjust else { return true }
+            guard let target else { return true }
             // 先に画面上のカーソルを動かし（OS の設定は変えない）、成功したときだけイベントの位置を同じにする。
             // 失敗したら元のイベントのまま返し、この押下の間は調整しない（v0.4 第2回レビュー 中5）
             guard CGWarpMouseCursorPosition(target) == .success else {
                 lock.lock()
                 warpFailed = true
-                lastTarget = nil
+                tracker.reset()
                 lock.unlock()
                 return true
             }
+            // ワープの直後はハードウェアの移動が約 0.25 秒抑制される（v0.4 で実機の加速が効かなかった原因の1つ）。
+            // マウスとカーソルの結び付けを明示して抑制を解く（結び付けを外すことはしない。既定の状態のまま）
+            CGAssociateMouseAndMouseCursorPosition(1)
             event.location = target
-            event.setDoubleValueField(.mouseEventDeltaX, value: delta.dx * rule.multiplier)
-            event.setDoubleValueField(.mouseEventDeltaY, value: delta.dy * rule.multiplier)
+            // アプリに渡す移動量は、実際に動かした量（画面の端で止めた分を含む）と揃える
+            event.setDoubleValueField(.mouseEventDeltaX, value: applied.dx)
+            event.setDoubleValueField(.mouseEventDeltaY, value: applied.dy)
+            lock.lock()
+            boostedEvents &+= 1
+            lock.unlock()
             return true
         default:
             return true
@@ -275,12 +325,38 @@ final class CursorSpeedEngine: @unchecked Sendable {
     }
 
     /// flagsChanged のフラグから、その修飾キー（左右を区別）が押されているか。
+    /// 左右のビットが付かないキーボード・リマップツールでも認識する（v0.5。Core の ModifierKeyState）。
     static func isModifierDown(_ code: UInt32, flags: CGEventFlags) -> Bool {
-        if code == KeyCode.fn { return flags.contains(.maskSecondaryFn) }
-        if code == 0x39 { return flags.contains(.maskAlphaShift) } // Caps Lock
-        guard let f = KeySender.modifierFlag(for: code) else { return false }
-        // デバイス依存の左右のビット（例: 右⌥ は 0x40）
-        let deviceBit = f.rawValue & 0xFFFF
-        return deviceBit != 0 ? flags.rawValue & deviceBit != 0 : flags.contains(f)
+        ModifierKeyState.isDown(code, flags: flags.rawValue)
+    }
+
+    /// 今そのキーが物理的に押されているか（key-up の取りこぼしの確認）。HID の状態だけを見る（Work Keying が送った合成の
+    /// 修飾キーを含むセッションの状態は見ない。v0.5 第1回レビュー 中4）。修飾キーは左右別の物理状態（keyState）を優先し、
+    /// フラグは左右のビットで押下を示すとき・左右の区別が付かないとき（リマップツール）だけ使う（Core の ModifierKeyState）。
+    static func isPhysicallyDown(_ code: UInt32) -> Bool {
+        let source = CGEventSourceStateID.hidSystemState
+        if KeyCode.modifierKeys.contains(code) {
+            let key = code == KeyCode.fn ? false : CGEventSource.keyState(source, key: CGKeyCode(code))
+            return ModifierKeyState.stillDown(code, keyStates: [key], flags: [CGEventSource.flagsState(source).rawValue])
+        }
+        return CGEventSource.keyState(source, key: CGKeyCode(code))
+    }
+
+    /// セッションの段階のフラグで、その修飾キーが押されているか（リマップツールが送った修飾キーの確認。第2回レビュー 中3）。
+    static func isSessionDown(_ code: UInt32) -> Bool {
+        ModifierKeyState.isDown(code, flags: CGEventSource.flagsState(.combinedSessionState).rawValue)
+    }
+
+    /// 設定画面のテスト表示用の状態
+    struct Snapshot: Equatable {
+        var pressed: [UInt32]
+        var boostedEvents: Int
+        var lastSeenKey: UInt32?
+    }
+
+    func snapshot() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return Snapshot(pressed: state.pressed, boostedEvents: boostedEvents, lastSeenKey: lastSeenKey)
     }
 }

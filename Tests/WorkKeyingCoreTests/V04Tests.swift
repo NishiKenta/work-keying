@@ -467,7 +467,7 @@ struct V04VoiceAndMigrationTests {
         let st = StartupState.resolve(settings: store.loadSettings(), history: store.loadHistory(), snippets: store.loadSnippets())
         #expect(st.settingsMigratedFrom == 3)
         #expect(st.saveSettingsNow && st.settingsWritable && !st.settingsFromNewerVersion)
-        #expect(st.settings.version == 4)
+        #expect(st.settings.version == AppSettings.currentVersion) // v0.5 では 5（v0.3 → 最新へ一度に移行）
         // 既存の値はそのまま
         #expect(st.settings.commandKanaSwitch && st.settings.historyLimit == 400 && !st.settings.showsHUD && st.settings.onboardingCompleted)
         #expect(st.settings.excludedBundleIDs == ["com.example.vault"])
@@ -495,7 +495,7 @@ struct V04VoiceAndMigrationTests {
 
     @Test("v0.3 から見ると v0.4 の設定は新しい版（上書きされない）。v0.4 より新しい版の設定も上書きしない")
     func newerVersionGuard() throws {
-        #expect(AppSettings.currentVersion == 4)
+        #expect(AppSettings.currentVersion >= 4) // v0.5 で 5
         var s = AppSettings()
         s.version = AppSettings.currentVersion + 1
         let data = try JSONEncoder().encode(s)

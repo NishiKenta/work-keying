@@ -97,13 +97,16 @@ public struct VoiceInputConfig: Codable, Hashable, Sendable {
     public var launchIfNeeded: Bool
     /// 呼び出すアプリの種類（v0.4）。v0.3 までの設定には無く、アプリ名・呼び出し方から推定する
     public var app: VoiceApp
+    /// key の後に順番に送るキー（v0.5。トグル（tap）のときだけ使う。key と合わせて最大 3 個）。空なら書かない
+    public var extraKeys: [KeyCombo]
 
     public static let aquaVoiceName = "Aqua Voice"
 
     /// 既定値は v0.3 までと同じ（Aqua Voice・Fn・押しっぱなし）。項目が欠けた設定ファイルを同じ意味で読むため。
     /// 新しく作るルールは `VoiceApp.defaultConfig`（Typeless など、選んだアプリの既定）を使う。
     public init(appName: String = VoiceInputConfig.aquaVoiceName, bundleID: String = "", method: Method = .hold,
-                key: KeyCombo = .fnKey, launchIfNeeded: Bool = true, app: VoiceApp? = nil) {
+                key: KeyCombo = .fnKey, launchIfNeeded: Bool = true, app: VoiceApp? = nil, extraKeys: [KeyCombo] = []) {
+        self.extraKeys = extraKeys
         self.appName = appName
         self.bundleID = bundleID
         self.method = method
@@ -112,7 +115,7 @@ public struct VoiceInputConfig: Codable, Hashable, Sendable {
         self.app = app ?? VoiceApp.infer(appName: appName, bundleID: bundleID, method: method)
     }
 
-    private enum CodingKeys: String, CodingKey { case appName, bundleID, method, key, launchIfNeeded, app }
+    private enum CodingKeys: String, CodingKey { case appName, bundleID, method, key, launchIfNeeded, app, extraKeys }
 
     /// 項目が欠けていても既定値で補う（将来の項目追加でも壊れないように）。app が無い（v0.3 まで）ときは推定する。
     public init(from decoder: Decoder) throws {
@@ -124,6 +127,24 @@ public struct VoiceInputConfig: Codable, Hashable, Sendable {
         key = try c.decodeIfPresent(KeyCombo.self, forKey: .key) ?? d.key
         launchIfNeeded = try c.decodeIfPresent(Bool.self, forKey: .launchIfNeeded) ?? d.launchIfNeeded
         app = try c.decodeIfPresent(VoiceApp.self, forKey: .app) ?? VoiceApp.infer(appName: appName, bundleID: bundleID, method: method)
+        extraKeys = try c.decodeIfPresent([KeyCombo].self, forKey: .extraKeys) ?? []
+    }
+
+    /// v0.4 までと同じ形で書く（extraKeys は使うときだけ書く）。
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(appName, forKey: .appName)
+        try c.encode(bundleID, forKey: .bundleID)
+        try c.encode(method, forKey: .method)
+        try c.encode(key, forKey: .key)
+        try c.encode(launchIfNeeded, forKey: .launchIfNeeded)
+        try c.encode(app, forKey: .app)
+        if !extraKeys.isEmpty { try c.encode(extraKeys, forKey: .extraKeys) }
+    }
+
+    /// 実際に送るキーの並び。トグルは key と extraKeys（最大 3 個）、ホールドは key だけ（押し続けるのは 1 個）。
+    public var keysToSend: [KeyCombo] {
+        method == .tap ? Array(([key] + extraKeys).prefix(KeySequence.maxKeys)) : [key]
     }
 
     /// キーを送る方式か。
@@ -134,7 +155,7 @@ public struct VoiceInputConfig: Codable, Hashable, Sendable {
     public var label: String {
         let app = appName.isEmpty ? "音声入力" : appName
         switch method {
-        case .tap: return "\(app)（\(key.displayString) を1回押す）"
+        case .tap: return "\(app)（\(extraKeys.isEmpty ? key.displayString + " を1回押す" : KeySequence.display(keysToSend) + " を順に送る")）"
         case .hold: return "\(app)（押している間 \(key.displayString)）"
         case .activateApp: return "\(app) を前面に / 起動"
         case .systemDictation: return "macOS の音声入力"
@@ -338,7 +359,7 @@ public extension ShortcutValidator {
 
     /// 送出するキーとして録音したキーを受け付けるか。
     static func sendRejection(_ combo: KeyCombo) -> String? {
-        if isReserved(combo) { return "⌘V は送れません（手動の貼り付け用に予約。自動ペーストはしません）" }
+        if isReserved(combo) { return "⌘V は送れません（手動の貼り付けとパネルの「選んだら即ペースト」用に予約）" }
         return nil
     }
 
@@ -368,10 +389,22 @@ public extension ShortcutValidator {
         case .sendKeys(let c):
             if let r = sendRejection(c) { out.append(.init(.error, r)) }
             if c == b.combo { out.append(.init(.error, "トリガーと同じキーは送れません（繰り返し発火するため）")) }
+        case .sendKeySequence(let keys):
+            out += KeySequence.issues(keys, trigger: b.combo)
         case .voiceInput(let v):
             if v.sendsKey, let r = sendRejection(v.key) { out.append(.init(.error, r)) }
             if v.sendsKey, v.key == b.combo { out.append(.init(.error, "トリガーと同じキーは送れません（繰り返し発火するため）")) }
+            if v.method == .tap, !v.extraKeys.isEmpty {
+                out += KeySequence.issues([v.key] + v.extraKeys, trigger: b.combo).filter { !($0.level == .error && $0.message.contains("トリガーと同じ") && v.key == b.combo) }
+            }
+            if v.method == .hold, !v.extraKeys.isEmpty {
+                out.append(.init(.info, "ホールドでは 1 つ目のキーだけを押し続けます（2 つ目以降はトグルのときに順番に送ります）"))
+            }
             if v.method == .activateApp, !v.hasApp { out.append(.init(.error, "アプリ名か Bundle ID を指定してください")) }
+        case .openSnippetFolder(let id):
+            if !settings.snippetFolders.contains(where: { $0.id == id }) {
+                out.append(.init(.error, "対象のスニペットフォルダが削除されているため実行しません（別のフォルダを選んでください）"))
+            }
         case .openURL(let u):
             switch URLActionPolicy.check(u, approvals: settings.urlSchemeApprovals) {
             case .failure(let r): out.append(.init(.error, r.message))
@@ -422,7 +455,7 @@ public extension ShortcutValidator {
     /// 合成キーとの衝突の理由。どのルールが送るキーかを具体的に示す。
     /// 送る側のルールが別の理由で実行できなくても、再発火を防ぐため（送る側を直したときに輪にならないよう）無効のままにする。
     static func syntheticConflictMessage(for b: ShortcutBinding, in settings: AppSettings) -> String {
-        if let sender = settings.bindings.first(where: { $0.id != b.id && isEligibleSender($0, in: settings.bindings) && $0.action.sentCombo == b.combo }) {
+        if let sender = settings.bindings.first(where: { $0.id != b.id && isEligibleSender($0, in: settings.bindings) && $0.action.sentCombos.contains(b.combo) }) {
             // 送る側も合成キーとの衝突で無効か（isRunnable は使わない。送り合う輪で再帰しないように）
             let runnable = !syntheticConflicts(bindings: settings.bindings, dictation: settings.dictationTrigger,
                                                commandKanaSwitch: settings.commandKanaSwitch).contains(sender.id)

@@ -193,6 +193,7 @@ extension ShortcutAction.Kind {
         ("編集（コピー・ペースト・カット）", [.copy, .paste, .cut]),
         ("キー送出・音声入力", [.voiceInput, .sendKeys]),
         ("クリップボード履歴・スニペット", [.showPanel, .expandSnippet, .openSnippetFolder]),
+        ("ToDo", [.toggleTodo]),
         ("その他", [.openURL, .screenshotToClipboard]),
     ]
 
@@ -210,6 +211,7 @@ extension ShortcutAction.Kind {
         case .expandSnippet: return .purple
         case .copy, .paste, .cut: return .mint
         case .missionControl: return .gray
+        case .toggleTodo: return .green
         }
     }
 }
@@ -516,6 +518,11 @@ struct ActionFields: View {
         case .missionControl:
             Section {
                 Text("ミッションコントロールを開きます（もう一度押すと閉じます）。macOS の ⌃↑ ショートカットを変更・無効にしていても動くよう、Mission Control.app を直接起動します。")
+                    .footnote()
+            }
+        case .toggleTodo:
+            Section {
+                Text("ToDo パネルを開きます（もう一度押すと閉じます）。どのアプリで作業中でも、入力欄に書いて ↩ で追加・↑↓ と Space で完了を切り替えられます。保存先（ローカル / Markdown）は設定 › ToDo で選びます。")
                     .footnote()
             }
         }

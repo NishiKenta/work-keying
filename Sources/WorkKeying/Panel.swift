@@ -78,6 +78,8 @@ final class PanelController {
     private var pasteTarget = PanelPasteTarget(origin: nil, focusedWindow: nil)
     private var cancellables: Set<AnyCancellable> = []
     var onOpenSettings: (() -> Void)?
+    /// 表示する直前に呼ぶ（ToDo のパネルを閉じる。v0.6.0）
+    var willShow: (() -> Void)?
 
     static let size = NSSize(width: 760, height: 520)
     static let cornerRadius: CGFloat = 26
@@ -131,6 +133,8 @@ final class PanelController {
             if let tab { withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { state.tab = tab } }
             return
         }
+        // ToDo のパネルを閉じる（同時に表示しない。v0.6.0 第1回レビュー 中2）。貼り付け先を記録する前に閉じる
+        willShow?()
         // 貼り付け先は、パネルを前に出す前に記録する（パネルは前面のアプリを奪わない）
         pasteTarget = PanelPasteTarget.capture()
         _ = generation.show()

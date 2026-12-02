@@ -12,6 +12,8 @@ public struct DataPaths: Equatable, Sendable {
     public static let settingsName = "settings.json"
     public static let historyName = "history.json"
     public static let snippetsName = "snippets.json"
+    /// ToDo（v0.6.0。Markdown 同期が OFF のときの保存先）
+    public static let todosName = "todos.json"
     /// 削除予定・未確定の画像の記録（HistoryPersister）。
     /// 保存先のロックに対応する前の版は `pending-images.json` を使っていた。名前を変えたので、ロックに対応していない
     /// 旧版が同じ保存先で動いても、この版の取り込み中の画像を台帳から知って消すことはない。
@@ -22,6 +24,7 @@ public struct DataPaths: Equatable, Sendable {
     public var settings: URL { root.appendingPathComponent(Self.settingsName) }
     public var history: URL { root.appendingPathComponent(Self.historyName) }
     public var snippets: URL { root.appendingPathComponent(Self.snippetsName) }
+    public var todos: URL { root.appendingPathComponent(Self.todosName) }
     public var images: URL { root.appendingPathComponent(Self.imagesName, isDirectory: true) }
 
     /// テスト・見本データ用。アプリ本体は `default()` か `demo()` だけを使う。
@@ -333,7 +336,9 @@ public final class DataStore: Sendable {
         rootDir = root
         imagesDir = root?.openChild(DataPaths.imagesName)
         if let root {
-            for n in [DataPaths.settingsName, DataPaths.historyName, DataPaths.snippetsName, DataPaths.pendingImagesName] { root.secure(n) }
+            for n in [DataPaths.settingsName, DataPaths.historyName, DataPaths.snippetsName, DataPaths.pendingImagesName, DataPaths.todosName] {
+                root.secure(n)
+            }
         }
         if let imagesDir {
             for n in imagesDir.fileNames() ?? [] where ImageJanitor.isManagedFileName(n) { imagesDir.secure(n) }
@@ -349,6 +354,29 @@ public final class DataStore: Sendable {
     public func loadSettings() -> StoredLoad<AppSettings> { load(DataPaths.settingsName) }
     public func loadSnippets() -> StoredLoad<[Snippet]> { load(DataPaths.snippetsName) }
     public func loadHistory() -> StoredLoad<ClipboardHistory> { load(DataPaths.historyName) }
+    /// ToDo（v0.6.0）。ToDo の上限（1000 件 × 500 文字）に見合う 8 MiB を上限にする（超えたら読めないものとして扱う）
+    public func loadTodos() -> StoredLoad<TodoList> {
+        guard let rootDir else { return .unavailable }
+        switch rootDir.read(DataPaths.todosName, maxBytes: min(jsonLimit, Self.maxTodosBytes)) {
+        case .missing: return .missing
+        case .unreadable: return .unreadable
+        case .data(let d):
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            guard let v = try? dec.decode(TodoList.self, from: d) else { return .unreadable }
+            return .loaded(v)
+        }
+    }
+    /// ToDo を 0600 の一時ファイルに書いて名前を置き換える（原子保存）。
+    @discardableResult public func saveTodos(_ v: TodoList) -> Bool {
+        guard let rootDir else { return false }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        guard let data = try? enc.encode(v), data.count <= min(jsonLimit, Self.maxTodosBytes) else { return false }
+        do { try rootDir.write(data, name: DataPaths.todosName); return true } catch { return false }
+    }
+    public static let maxTodosBytes = 8 * 1024 * 1024
 
     /// 保存先にある履歴ファイルが参照する画像（照合キー）。画像を消す直前に、消してよいかを確かめるために使う。
     ///

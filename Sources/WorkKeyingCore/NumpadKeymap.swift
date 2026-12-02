@@ -152,6 +152,7 @@ public extension ShortcutAction {
         case .paste: return "ペースト"
         case .cut: return "カット"
         case .missionControl: return "Mission Control"
+        case .toggleTodo: return "ToDo"
         }
     }
 }

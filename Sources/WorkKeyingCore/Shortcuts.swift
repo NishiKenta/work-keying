@@ -211,10 +211,13 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
     case cut
     /// ミッションコントロールを開く（Mission Control.app を起動する。v0.5.1）
     case missionControl
+    /// ToDo パネルを開閉する（v0.6.0。もう一度押すと閉じる）
+    case toggleTodo
 
     public enum Kind: String, CaseIterable, Sendable {
         case showPanel, openSnippetFolder, voiceInput, activateApp, cycleApps, openURL, sendKeys, screenshotToClipboard, toggleDictation, expandSnippet
         case copy, paste, cut, missionControl
+        case toggleTodo
 
         public var label: String {
             switch self {
@@ -232,6 +235,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
             case .paste: return "ペースト（⌘V）"
             case .cut: return "カット（⌘X）"
             case .missionControl: return "ミッションコントロールを開く"
+            case .toggleTodo: return "ToDo を開閉"
             }
         }
 
@@ -251,6 +255,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
             case .paste: return "doc.on.clipboard"
             case .cut: return "scissors"
             case .missionControl: return "rectangle.3.group"
+            case .toggleTodo: return "checklist"
             }
         }
     }
@@ -271,6 +276,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .paste: return .paste
         case .cut: return .cut
         case .missionControl: return .missionControl
+        case .toggleTodo: return .toggleTodo
         }
     }
 
@@ -325,6 +331,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case showPanel, activateApp, screenshotToClipboard, toggleDictation, expandSnippet, voiceInput, openURL, sendKeys, cycleApps
         case sendKeySequence, openSnippetFolder
         case copy, paste, cut, missionControl
+        case toggleTodo
     }
     private enum AppKeys: String, CodingKey { case bundleID, name, path }
     private enum SnippetKeys: String, CodingKey { case id }
@@ -344,6 +351,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .paste: self = .paste
         case .cut: self = .cut
         case .missionControl: self = .missionControl
+        case .toggleTodo: self = .toggleTodo
         case .activateApp:
             let a = try c.nestedContainer(keyedBy: AppKeys.self, forKey: .activateApp)
             self = .activateApp(bundleID: try a.decode(String.self, forKey: .bundleID), name: try a.decode(String.self, forKey: .name),
@@ -377,6 +385,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .paste: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .paste)
         case .cut: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .cut)
         case .missionControl: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .missionControl)
+        case .toggleTodo: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .toggleTodo)
         case .activateApp(let id, let name, let path):
             var a = c.nestedContainer(keyedBy: AppKeys.self, forKey: .activateApp)
             try a.encode(id, forKey: .bundleID)
@@ -439,6 +448,7 @@ public extension ShortcutAction.Kind {
         case .paste: return .paste
         case .cut: return .cut
         case .missionControl: return .missionControl
+        case .toggleTodo: return .toggleTodo
         }
     }
 }
@@ -504,6 +514,12 @@ public struct ShortcutBinding: Codable, Identifiable, Hashable, Sendable {
         case .copy, .paste, .cut, .missionControl: return true
         default: return false
         }
+    }
+
+    /// v0.5.1 までの版では読めない項目（ToDo を開閉する操作）を使っているか（v0.6.0）。
+    public var usesV06Features: Bool {
+        if case .toggleTodo = action { return true }
+        return false
     }
 
     /// v0.4 までの版では読めない項目（複数キーの送出・スニペットフォルダを開く）を使っているか（v0.5）。

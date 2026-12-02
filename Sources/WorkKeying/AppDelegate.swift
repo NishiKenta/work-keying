@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import WorkKeyingCore
 
 @MainActor
@@ -9,6 +10,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: PanelController!
     private var settingsWindow: SettingsWindowController!
     private var statusItem: NSStatusItem!
+    /// ToDo パネル（v0.6.0）と、メニューバーの ToDo ボタン（クリックで開閉・未完了の件数）
+    private var todoPanel: TodoPanelController!
+    private var todoStatusItem: NSStatusItem?
+    private var todoMenuItem: NSMenuItem?
+    private var todoCountCancellable: AnyCancellable?
     /// ホットキーの連打・合成キーによる再入を間引く
     private var debouncer = ActionDebouncer(interval: 0.25)
     /// `--demo`（スクリーンショット用）。実際のクリップボードを読まず、グローバルショートカットも登録しない
@@ -52,10 +58,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel = PanelController(model: model, copier: copier)
         settingsWindow = SettingsWindowController(model: model)
         panel.onOpenSettings = { [weak self] in self?.settingsWindow.show() }
+        todoPanel = TodoPanelController(model: model.todo)
+        todoPanel.onOpenSettings = { [weak self] in self?.settingsWindow.show(section: .todo) }
+        // クリップボードのパネルと ToDo のパネルは同時に表示しない（どの入口から開いても、表示の直前に相手を閉じる）
+        todoPanel.willShow = { [weak self] in self?.panel.hide(animated: false) }
+        panel.willShow = { [weak self] in self?.todoPanel.hide(animated: false) }
+        todoPanel.isToggleButtonWindow = { [weak self] w in w === self?.todoStatusItem?.button?.window }
+        todoPanel.anchorRect = { [weak self] in
+            guard let item = self?.todoStatusItem, item.isVisible, let b = item.button, let w = b.window else { return nil }
+            return w.convertToScreen(b.convert(b.bounds, to: nil))
+        }
         // 音声入力のキーを押し続けている間は、メニューバーのアイコンを「録音中」にする
         KeyOutput.shared.onHoldChange = { [weak self] in self?.updateStatusIcon() }
 
         setupStatusItem()
+        // 未完了の件数が変わったらメニューバーの件数を更新する（objectWillChange の後、値が変わってから読む）
+        todoCountCancellable = model.todo.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.updateTodoButton() } }
+        }
         if !demo { monitor.start() } // 見本データのときは実際のクリップボードを読まない
 
         // 単押し（Carbon のホットキー）
@@ -128,6 +148,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let list = self.panel.state.entries
                     if list.indices.contains(h) { self.panel.state.hoveredID = list[h].id }
                 }
+            }
+        }
+        // --todo-markdown <path>（見本データのときだけ）: ToDo を指定した .md と同期する（スクリーンショット用）
+        if demo, let raw = value("--todo-markdown"), case .success(let p) = MarkdownSyncTarget.canonicalPath(raw) {
+            model.settings.todo = TodoSettings(markdownSyncEnabled: true, markdownPath: p)
+        }
+        // --show-todo（スクリーンショット用）: ToDo パネルを開く。--todo-show-completed で完了済みを開き、--todo-select N で N 番目を選ぶ
+        if args.contains("--show-todo") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                self.todoPanel.show()
+                if args.contains("--todo-show-completed") { self.todoPanel.state.showCompleted = true }
+                if let n = value("--todo-select").flatMap(Int.init) {
+                    let ids = self.todoPanel.state.visibleIDs
+                    if ids.indices.contains(n) { self.todoPanel.state.selection = ids[n] }
+                }
+                if let h = value("--todo-hover").flatMap(Int.init) {
+                    let ids = self.todoPanel.state.visibleIDs
+                    if ids.indices.contains(h) { self.todoPanel.state.hoveredID = ids[h] }
+                }
+                if let q = value("--todo-input") { self.todoPanel.state.input = q }
+                // --todo-add 本文（見本データのときだけ）: 追加の経路（保存・Markdown への書き込み）を確かめる
+                if demo, let t = value("--todo-add") { self.model.todo.perform(.add(t)) }
             }
         }
         if args.contains("--show-settings") { settingsWindow.show(section: .shortcuts) }
@@ -205,6 +247,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applySettings(_ s: AppSettings) {
         HUD.enabled = s.showsHUD
+        // ToDo の保存先（ローカル / Markdown）とメニューバーのボタン（見本データでも反映する）
+        model.todo.apply(settings: s.validated().todo)
+        updateTodoButton()
         guard !isDemo else { return } // 見本データのときはキーを奪わない（普段使いの Work Keying と衝突しない）
         HotKeyCenter.shared.register(s, snippetIDs: Set(model.snippets.map(\.id)))
         // 使えなくなったときに1回だけ知らせる（設定を変えるたびには出さない）
@@ -405,6 +450,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             runEditCommand(binding, origin: origin)
         case .missionControl:
             MissionControl.open { error in Toast.show(error, symbol: "exclamationmark.triangle.fill") }
+        case .toggleTodo:
+            todoPanel.toggle()
         }
     }
 
@@ -534,6 +581,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let open = NSMenuItem(title: "パネルを開く", action: #selector(openPanel), keyEquivalent: "")
         open.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
         menu.addItem(open)
+        let todo = NSMenuItem(title: "ToDo を開く", action: #selector(toggleTodoPanel), keyEquivalent: "")
+        todo.image = NSImage(systemSymbolName: "checklist", accessibilityDescription: nil)
+        menu.addItem(todo)
+        todoMenuItem = todo
         let pause = NSMenuItem(title: "一時停止", action: #selector(togglePause), keyEquivalent: "")
         pause.image = NSImage(systemSymbolName: "pause.circle", accessibilityDescription: nil)
         pause.toolTip = "ショートカットとクリップボードの取り込みを止めます（もう一度選ぶと再開）"
@@ -555,6 +606,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "Work Keying を終了", action: #selector(quit), keyEquivalent: "q"))
         for item in menu.items { item.target = self }
         statusItem.menu = menu
+        setupTodoStatusItem()
+    }
+
+    /// メニューバーの ToDo ボタン（v0.6.0）。メインのアイコンの左隣に出る。クリックで ToDo パネルを開閉し、
+    /// 右クリック（⌃クリック）で小さなメニューを出す。未完了の件数を控えめに横へ出す（0 件のときは出さない）。
+    private func setupTodoStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = "WorkKeyingTodo"
+        if let b = item.button {
+            let img = NSImage(systemSymbolName: "checklist", accessibilityDescription: "ToDo")
+            img?.isTemplate = true
+            b.image = img
+            b.imagePosition = .imageLeading
+            b.target = self
+            b.action = #selector(todoButtonClicked(_:))
+            b.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            b.toolTip = "ToDo（クリックで開閉・右クリックでメニュー）"
+        }
+        todoStatusItem = item
+        updateTodoButton()
+    }
+
+    /// ToDo ボタンの表示・件数と、メニューの項目の名前を今の状態に合わせる。
+    private func updateTodoButton() {
+        guard let model else { return }
+        let t = model.settings.todo
+        let count = model.todo.openCount
+        todoStatusItem?.isVisible = t.showsMenuBarButton
+        if let b = todoStatusItem?.button {
+            if let text = TodoBadge.text(openCount: count, enabled: t.showsBadge) {
+                b.attributedTitle = NSAttributedString(string: text, attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+                    .baselineOffset: 0.5,
+                ])
+                b.imagePosition = .imageLeading
+            } else {
+                b.title = ""
+                b.imagePosition = .imageOnly
+            }
+            b.setAccessibilityLabel(count > 0 ? "ToDo（未完了 \(count) 件）" : "ToDo")
+        }
+        // メニューを開くクリックでパネルは閉じるので、メニューの項目はいつも「開く」
+        todoMenuItem?.title = count > 0 ? "ToDo を開く（未完了 \(count) 件）" : "ToDo を開く"
+    }
+
+    @objc private func todoButtonClicked(_ sender: NSStatusBarButton) {
+        let e = NSApp.currentEvent
+        if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true {
+            showTodoButtonMenu()
+        } else {
+            todoPanel.toggle()
+            updateTodoButton()
+        }
+    }
+
+    /// ToDo ボタンの右クリックのメニュー
+    private func showTodoButtonMenu() {
+        guard let item = todoStatusItem else { return }
+        todoPanel.hide(animated: false)
+        let m = NSMenu()
+        let open = NSMenuItem(title: "ToDo を開く", action: #selector(toggleTodoPanel), keyEquivalent: "")
+        open.image = NSImage(systemSymbolName: "checklist", accessibilityDescription: nil)
+        m.addItem(open)
+        let done = model.todo.completedItems.count
+        let clear = NSMenuItem(title: done > 0 ? "完了済み \(done) 件を整理" : "完了済みを整理", action: #selector(clearCompletedTodos),
+                               keyEquivalent: "")
+        clear.isEnabled = done > 0
+        m.addItem(clear)
+        m.addItem(.separator())
+        m.addItem(NSMenuItem(title: "ToDo の設定…", action: #selector(openTodoSettings), keyEquivalent: ""))
+        m.addItem(NSMenuItem(title: "このボタンを隠す", action: #selector(hideTodoButton), keyEquivalent: ""))
+        for i in m.items { i.target = self }
+        item.menu = m
+        item.button?.performClick(nil)
+        item.menu = nil // 次の左クリックはパネルの開閉に戻す
+    }
+
+    @objc private func toggleTodoPanel() { DispatchQueue.main.async { self.todoPanel.toggle(); self.updateTodoButton() } }
+    @objc private func clearCompletedTodos() {
+        let n = model.todo.completedItems.count
+        // 整理できたときだけ成功を出す（保存の失敗はモデルが知らせる。v0.6.0 第1回レビュー 中3）
+        model.todo.perform(.clearCompleted) { outcome in
+            if outcome.succeeded { HUD.success("完了済み \(n) 件を整理しました", symbol: "checkmark.circle.fill") }
+        }
+    }
+    @objc private func openTodoSettings() { settingsWindow.show(section: .todo) }
+    @objc private func hideTodoButton() {
+        model.settings.todo.showsMenuBarButton = false
+        HUD.success("ToDo ボタンを隠しました（設定 › ToDo で戻せます）", symbol: "eye.slash")
     }
 
     /// メニューバーのアイコンを今の状態（通常 / 一時停止 / 録音中）に合わせる。SF Symbols のモノクロのテンプレート画像。
@@ -696,6 +836,17 @@ enum DemoData {
                                                              KeyCombo(keyCode: 0x50, modifiers: KeyCombo.control | KeyCombo.option)])))
         s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: KeyCode.keypad6, modifiers: KeyCombo.shift),
                                           action: .openSnippetFolder(id: SnippetFolder.promptsID)))
+        // v0.6.0: ToDo を開閉（⌃⌥T）と、ToDo の見本（未完了 5 件・完了済み 2 件）
+        s.bindings.append(ShortcutBinding(combo: KeyCombo(keyCode: 0x11, modifiers: KeyCombo.control | KeyCombo.option), action: .toggleTodo))
+        var todos = TodoList()
+        for (i, t) in ["週次レポートの数字を更新する", "12/8 リリース用の DMG を作る", "デザインレビューのコメントに返信",
+                       "経費精算（11 月分）を提出", "Obsidian の今日のメモを整理", "請求書を送る", "スクリーンショットを撮り直す"].enumerated() {
+            todos.apply(.add(t), now: now.addingTimeInterval(TimeInterval(i - 10) * 600))
+        }
+        for t in todos.items where ["請求書を送る", "スクリーンショットを撮り直す"].contains(t.title) {
+            todos.apply(.setDone(t.id, true), now: now)
+        }
+        store.saveTodos(todos)
         // カーソル速度の見本（右⌥ で加速・右⇧ で精密）
         s.cursorSpeedRules = [CursorSpeedRule(enabled: true, keyCode: KeyCode.rightOption, multiplier: 2.5),
                               CursorSpeedRule(enabled: true, keyCode: KeyCode.rightShift, multiplier: 0.4)]

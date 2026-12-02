@@ -20,8 +20,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public static let historyLimitRange = 50...2000
     /// 設定ファイルの形式。v0.1 のファイルには無く、1 として扱う。v0.2 で 2（自由ショートカット）、
     /// v0.3 で 3（オンボーディングの完了・HUD の表示）、v0.4 で 4（押し方・アプリの範囲・アプリの巡回・
-    /// カーソル速度・音声入力アプリの種類）、v0.5 で 5（スニペットフォルダ・複数キーの送出・フォルダを開く操作）。
-    public static let currentVersion = 5
+    /// カーソル速度・音声入力アプリの種類）、v0.5 で 5（スニペットフォルダ・複数キーの送出・フォルダを開く操作）、
+    /// v0.6.0 で 6（ToDo の設定・ToDo を開閉する操作。v0.5.1 は 6 の設定を「新しい版の設定」として上書きしない）。
+    public static let currentVersion = 6
 
     public var version: Int
 
@@ -47,6 +48,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// パネルで項目を選んだら、コピーに続けて元のアプリへ貼り付ける（v0.5 Instant Paste。既定 ON）。
     /// OFF のときは従来どおりコピーだけ（⌥↩・⌥クリック・右クリックの「コピーのみ」は ON でもコピーだけ）
     public var autoPaste: Bool
+    /// ToDo（v0.6.0。メニューバーのボタン・件数・Markdown 同期）。v0.5.1 までの設定には無く、既定値（ローカル保存）
+    public var todo: TodoSettings
 
     public init(
         bindings: [ShortcutBinding] = ShortcutBinding.defaultPreset(),
@@ -69,6 +72,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.cursorSpeedRules = CursorSpeedRule.defaults()
         self.snippetFolders = SnippetFolder.defaults
         self.autoPaste = true
+        self.todo = TodoSettings()
     }
 
     /// 古いバージョンの設定ファイルに無い項目は既定値で補う。
@@ -91,6 +95,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         cursorSpeedRules = try c.decodeIfPresent([CursorSpeedRule].self, forKey: .cursorSpeedRules) ?? d.cursorSpeedRules
         snippetFolders = try c.decodeIfPresent([SnippetFolder].self, forKey: .snippetFolders) ?? d.snippetFolders
         autoPaste = try c.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? d.autoPaste
+        todo = try c.decodeIfPresent(TodoSettings.self, forKey: .todo) ?? d.todo
     }
 }
 

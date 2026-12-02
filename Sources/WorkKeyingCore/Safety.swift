@@ -85,6 +85,8 @@ public extension AppSettings {
         }
         // スニペットフォルダは上限の数まで・ID の重複なし・名前を整える（v0.5）
         s.snippetFolders = SnippetLibrary.sanitized(s.snippetFolders)
+        // ToDo の Markdown の場所は絶対パス・上限の長さまで（v0.6.0）
+        s.todo = s.todo.validated()
         return s
     }
 }

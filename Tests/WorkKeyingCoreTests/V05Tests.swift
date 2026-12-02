@@ -371,7 +371,7 @@ struct V05SnippetFolderTests {
         let st = StartupState.resolve(settings: store.loadSettings(), history: store.loadHistory(), snippets: store.loadSnippets())
         #expect(st.settingsMigratedFrom == 4)
         #expect(st.saveSettingsNow && st.settingsWritable)
-        #expect(st.settings.version == 5 && st.settings.historyLimit == 400)
+        #expect(st.settings.version == AppSettings.currentVersion && st.settings.historyLimit == 400) // v0.6.0 で 6
         #expect(st.settings.snippetFolders.count == 2)
     }
 
@@ -663,9 +663,10 @@ struct V05SnippetTransferTests {
         #expect(plan.snippets.first?.folderID == nil)
     }
 
-    @Test("形式 5 以降（未来の版）の設定ファイルは読まない（v0.5.1 で形式 4 を追加）")
+    @Test("今の形式より新しい（未来の版の）設定ファイルは読まない（v0.5.1 で形式 4、v0.6.0 で形式 5 を追加）")
     func futureFormat() {
-        let json = #"{"format":"work-keying.settings-export","formatVersion":5,"appVersion":"9","exportedAt":"2026-12-01T00:00:00Z","bindings":[],"snippets":[]}"#
-        #expect(SettingsTransfer.parse(Data(json.utf8)) == .failure(.unsupportedVersion(5)))
+        let v = SettingsExport.currentFormatVersion + 1
+        let json = #"{"format":"work-keying.settings-export","formatVersion":\#(v),"appVersion":"9","exportedAt":"2026-12-01T00:00:00Z","bindings":[],"snippets":[]}"#
+        #expect(SettingsTransfer.parse(Data(json.utf8)) == .failure(.unsupportedVersion(v)))
     }
 }

@@ -7,6 +7,8 @@ import WorkKeyingCore
 @MainActor
 final class AppModel: ObservableObject {
     let store: DataStore
+    /// ToDo（v0.6.0）
+    let todo: TodoModel
     var paths: DataPaths { store.paths }
     /// 旧版のカスタム保存先（WORK_KEYING_DATA_DIR）に残っているデータ。v0.1 では読み込まない。
     let legacyDataLocations: [URL]
@@ -73,6 +75,8 @@ final class AppModel: ObservableObject {
         // 固定の場所を用意し、所有を確認する（所有できなければ保存せずメモリ上だけで動く）
         let store = DataStore(paths: paths)
         self.store = store
+        // ToDo（v0.6.0）。保存先の切り替え（ローカル / Markdown）は設定の反映（AppDelegate.applySettings）で行う
+        todo = TodoModel(store: store)
         // 設定を読む前に、途中で止まった取り込みがあれば取り込み前の設定に戻す（新旧の設定を混在させない）
         importRecovery = store.recoverInterruptedImport()
         legacyDataLocations = LegacyDataLocation.detect(environment: environment, current: paths)

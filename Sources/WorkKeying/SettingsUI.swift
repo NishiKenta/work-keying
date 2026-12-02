@@ -73,7 +73,7 @@ enum ShortcutsViewMode: String, CaseIterable, Identifiable {
 
 /// Arc のサイドバーと同じ並び（一般 / クリップボード / スニペット / ショートカット / 権限）。
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, clipboard, snippets, shortcuts, pointer, permissions
+    case general, clipboard, snippets, todo, shortcuts, pointer, permissions
     var id: String { rawValue }
 
     /// サイドバーの短いラベル
@@ -82,6 +82,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general: return "一般"
         case .clipboard: return "クリップボード"
         case .snippets: return "スニペット"
+        case .todo: return "ToDo"
         case .shortcuts: return "ショートカット"
         case .pointer: return "カーソル速度"
         case .permissions: return "権限"
@@ -93,6 +94,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general: return "一般"
         case .shortcuts: return "キーボードショートカット"
         case .snippets: return "スニペット"
+        case .todo: return "ToDo リスト"
         case .clipboard: return "クリップボード履歴"
         case .pointer: return "押している間のカーソル速度"
         case .permissions: return "プライバシーと権限"
@@ -104,6 +106,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general: return "入力・HUD・設定の共有・保存先"
         case .shortcuts: return "キー・押し方・操作・有効にするアプリを自由に組み合わせるグローバルショートカット"
         case .snippets: return "変数つきの定型文。パネルやショートカットからすぐコピー"
+        case .todo: return "メニューバー・ショートカットから開くコンパクトな ToDo。ローカル保存か Markdown のチェックリストと同期"
         case .clipboard: return "保存する件数・画像・保存しないアプリ"
         case .pointer: return "キーを押している間だけ加速・減速（macOS のトラッキング速度は変えません）"
         case .permissions: return "キーの送出に使うアクセシビリティ"
@@ -115,6 +118,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general: return "gearshape.fill"
         case .shortcuts: return "keyboard.fill"
         case .snippets: return "text.bubble.fill"
+        case .todo: return "checklist"
         case .clipboard: return "doc.on.clipboard.fill"
         case .pointer: return "cursorarrow.motionlines"
         case .permissions: return "hand.raised.fill"
@@ -126,6 +130,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general: return .gray
         case .shortcuts: return .blue
         case .snippets: return .purple
+        case .todo: return .green
         case .clipboard: return .orange
         case .pointer: return .teal
         case .permissions: return .indigo
@@ -156,6 +161,7 @@ struct SettingsView: View {
                     case .general: GeneralPane(model: model, router: router)
                     case .shortcuts: ShortcutsPane(model: model, router: router)
                     case .snippets: SnippetsPane(model: model, router: router)
+                    case .todo: TodoPane(model: model, todo: model.todo, router: router)
                     case .clipboard: ClipboardPane(model: model)
                     case .pointer: CursorSpeedPane(model: model)
                     case .permissions: PermissionsPane(model: model)

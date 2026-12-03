@@ -406,6 +406,7 @@ struct GeneralPane: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                PanelPlacementPicker(model: model, showsCaption: true)
             } header: { Text("パネル") }
 
             Section {
@@ -583,6 +584,36 @@ enum SnippetFolderFilter: Hashable {
     case unfiled
 }
 
+/// パネル（クリップボード・スニペット）を開く位置の切り替え（v0.6.2）。設定 › 一般 と 設定 › スニペット の両方に出し、1 クリックで切り替える。
+struct PanelPlacementPicker: View {
+    @ObservedObject var model: AppModel
+    /// 説明の文を出す（一般の画面）。スニペットの画面ではフォルダのバーに収まるよう、切り替えだけにする
+    var showsCaption: Bool
+
+    var body: some View {
+        if showsCaption {
+            VStack(alignment: .leading, spacing: 6) {
+                LabeledContent("パネルを開く位置") { picker }
+                Text("「画面の中央」はマウスのある画面の中央やや上（これまでどおり）。「マウスの位置」はパネルの左上をマウスの位置に合わせ、画面の端ではパネル全体が見えるよう内側へ寄せます（複数の画面ではマウスのある画面に出します）。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } else {
+            picker.help("パネルを開く位置（設定 › 一般 と同じ設定）")
+        }
+    }
+
+    private var picker: some View {
+        Picker("パネルを開く位置", selection: $model.settings.panelPlacement) {
+            ForEach(PanelPlacement.allCases) { p in
+                Label(p.title, systemImage: p.symbol).tag(p)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+    }
+}
+
 struct SnippetsPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var router: SettingsRouter
@@ -694,6 +725,7 @@ struct SnippetsPane: View {
                 }
             } label: { Label("フォルダ", systemImage: "folder.badge.gearshape") }
                 .fixedSize()
+            PanelPlacementPicker(model: model, showsCaption: false)
         }
     }
 

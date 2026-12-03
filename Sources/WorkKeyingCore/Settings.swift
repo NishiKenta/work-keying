@@ -22,7 +22,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// v0.3 で 3（オンボーディングの完了・HUD の表示）、v0.4 で 4（押し方・アプリの範囲・アプリの巡回・
     /// カーソル速度・音声入力アプリの種類）、v0.5 で 5（スニペットフォルダ・複数キーの送出・フォルダを開く操作）、
     /// v0.6.0 で 6（ToDo の設定・ToDo を開閉する操作。v0.5.1 は 6 の設定を「新しい版の設定」として上書きしない）、
-    /// v0.6.1 で 7（前のアプリに戻る操作）。
+    /// v0.6.1 で 7（前のアプリに戻る操作）。v0.6.2 はパネルを開く位置の項目を足しただけで、7 のまま。
     ///
     /// 新しい操作を足した版は、形式の番号も上げる（v0.6.1 第1回レビュー 中5）。古い版の設定を読んだ最初の起動で、移行前の
     /// settings.json を `settings.json.backup-v6-*` に複製してから新しい形式で保存する（AppModel）。古い版に戻すと、
@@ -56,6 +56,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var autoPaste: Bool
     /// ToDo（v0.6.0。メニューバーのボタン・件数・Markdown 同期）。v0.5.1 までの設定には無く、既定値（ローカル保存）
     public var todo: TodoSettings
+    /// クリップボード・スニペットのパネルを開く位置（v0.6.2。既定は画面の中央＝v0.6.1 までと同じ）。
+    /// 項目を足しただけで操作は増えないので、形式の番号は上げない。v0.6.1 以前の設定には無く、既定値で読む。
+    /// 古い版はこの項目を知らずに読み飛ばし、保存すると消える（古い版では画面の中央に戻るだけで、ほかの設定は失わない）。
+    public var panelPlacement: PanelPlacement
 
     public init(
         bindings: [ShortcutBinding] = ShortcutBinding.defaultPreset(),
@@ -79,6 +83,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.snippetFolders = SnippetFolder.defaults
         self.autoPaste = true
         self.todo = TodoSettings()
+        self.panelPlacement = .default
     }
 
     /// 古いバージョンの設定ファイルに無い項目は既定値で補う。
@@ -102,6 +107,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         snippetFolders = try c.decodeIfPresent([SnippetFolder].self, forKey: .snippetFolders) ?? d.snippetFolders
         autoPaste = try c.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? d.autoPaste
         todo = try c.decodeIfPresent(TodoSettings.self, forKey: .todo) ?? d.todo
+        // 壊れた値（文字列でないなど）でも設定全体は捨てず、既定値にする
+        panelPlacement = (try? c.decodeIfPresent(PanelPlacement.self, forKey: .panelPlacement)) ?? d.panelPlacement
     }
 }
 

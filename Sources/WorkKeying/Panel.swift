@@ -147,11 +147,11 @@ final class PanelController {
         state.appeared = false
         state.openToken += 1
 
-        // マウスのある画面の中央やや上（Spotlight と同じ位置感）
-        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
-        if let vf = screen?.visibleFrame {
-            let origin = NSPoint(x: vf.midX - Self.size.width / 2, y: vf.minY + vf.height * 0.6 - Self.size.height / 2)
-            panel.setFrame(NSRect(origin: origin, size: Self.size), display: false)
+        // 設定の位置に置く（既定はマウスのある画面の中央やや上。マウスの位置なら、その画面の中に収める。v0.6.2）
+        let screens = NSScreen.screens.map { ScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        if let frame = PanelPlacementCalculator.frame(for: model.settings.panelPlacement, panelSize: Self.size,
+                                                      mouse: NSEvent.mouseLocation, screens: screens) {
+            panel.setFrame(frame, display: false)
         }
         panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)

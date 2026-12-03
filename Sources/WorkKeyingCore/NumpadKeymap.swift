@@ -153,6 +153,7 @@ public extension ShortcutAction {
         case .cut: return "カット"
         case .missionControl: return "Mission Control"
         case .toggleTodo: return "ToDo"
+        case .previousApp: return "前のアプリ"
         }
     }
 }

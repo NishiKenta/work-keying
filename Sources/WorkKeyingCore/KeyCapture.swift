@@ -72,6 +72,21 @@ public struct KeyCaptureState<Value: Sendable>: Sendable {
         return .pass
     }
 
+    /// タップのスレッドからの押下。fromCurrentTap は、呼び出し元のタップがまだ現行か（状態を守るロックの中で確かめた値）。
+    /// 古いタップ（外した・作り直した後の世代）からの呼び出しなら状態に一切触れず、そのまま通す（取り込み中のキーの繰り返し
+    /// として止めることもしない。v0.6.1 第5回レビュー 中1）。
+    public mutating func keyDown(_ code: UInt32, fromCurrentTap: Bool, enabled: Bool, match: () -> Value?) -> Down {
+        guard fromCurrentTap else { return .pass }
+        return keyDown(code, enabled: enabled, match: match)
+    }
+
+    /// タップのスレッドからの離脱。古いタップからの呼び出しなら状態に一切触れず、そのまま通す（今のタップが止めている押下の
+    /// 記録を解かない。v0.6.1 第5回レビュー 中1）。
+    public mutating func keyUp(_ code: UInt32, fromCurrentTap: Bool) -> Up {
+        guard fromCurrentTap else { return .pass }
+        return keyUp(code)
+    }
+
     /// 押下を止めているキー
     public var codes: [UInt32] { Array(held.keys) }
 
@@ -161,11 +176,24 @@ public enum PressOrigin {
 /// - 世代（中1）: ルールか、キーを取り込むかどうか（一時停止・素通し・キーの記録）が変わるたびに世代を進める。押下には
 ///   取り込んだときの世代を付け、取り出すときに今の世代と違う押下は捨てる（無効にして戻した・一時停止してすぐ再開した、
 ///   のように値が元に戻っても、切り替える前の押下では発動も送り直しもしない）。離脱は必ず返す（押し続けているキーを離すため）
-public struct GestureInbox<Rules: Equatable & Sendable, Input: Sendable>: Sendable {
-    private struct Entry: Sendable {
-        let generation: Int
-        let isPress: Bool
-        let input: Input
+/// - 取りこぼし（v0.6.1 第2回レビュー 中1）: タップが止まっていたときは、溜まっている入力を捨てて世代を進め、取りこぼしの目印
+///   （Lost。押していた扱いのルールなど）を入力と同じ列に入れる。メインスレッドは取り出した順に処理するので、取りこぼしの後始末は
+///   必ず、動かし直した後の入力・時間切れの判定より先に行われる（別のキューで知らせると、後始末が後の入力を捨てることがある）
+/// - 古い世代の押下（第2回レビュー 中1）: 取り込むと決めてから記録するまでの間（宛先の問い合わせの待ち時間など）に世代が
+///   進んだら、その押下は取り込まない（`isCurrent` で確かめる）
+public struct GestureInbox<Rules: Equatable & Sendable, Input: Sendable, Lost: Sendable>: Sendable {
+    /// 取り出したもの（受け取った順）
+    public enum Item: Sendable {
+        case input(Input)
+        /// タップが止まっていた（取りこぼした）。この後の入力は動かし直した後のもの
+        case lost(Lost)
+    }
+
+    private enum Entry: Sendable {
+        case input(generation: Int, isPress: Bool, Input)
+        case lost(Lost)
+
+        var isInput: Bool { if case .input = self { return true } else { return false } }
     }
 
     public private(set) var generation = 0
@@ -176,6 +204,9 @@ public struct GestureInbox<Rules: Equatable & Sendable, Input: Sendable>: Sendab
     public init(rules: Rules) { self.rules = rules }
 
     public var isEmpty: Bool { pending.isEmpty }
+
+    /// 今の世代か（取り込むと決めたときの世代が、記録する時点でも今の世代か。違えば取り込まない）
+    public func isCurrent(_ generation: Int) -> Bool { generation == self.generation }
 
     /// ルール・取り込むかどうかを更新する。どちらかが変わったら世代を進めて true を返す
     /// （呼び出し側は、待っている判定とタイマーを捨てる）。
@@ -189,17 +220,38 @@ public struct GestureInbox<Rules: Equatable & Sendable, Input: Sendable>: Sendab
 
     /// タップが受け取った入力を溜める。generation は、その押下を取り込むと決めたときの世代。
     public mutating func append(_ input: Input, isPress: Bool, generation: Int) {
-        pending.append(Entry(generation: generation, isPress: isPress, input: input))
+        pending.append(.input(generation: generation, isPress: isPress, input))
     }
 
-    /// 溜まっている入力を、受け取った順にすべて取り出す。今の世代でない押下は捨てる。
-    public mutating func drain() -> [Input] {
+    /// タップが止まっていた（入力を取りこぼした）。溜まっている入力を捨て、世代を進め、取りこぼしの目印を入れる
+    /// （v0.6.1 第1回レビュー 中1・第2回レビュー 中1）。まだ取り出していない前の目印は残す（後始末を飛ばさない）。
+    /// 止まる前に取り込みを決めた押下が後から append されても、drain で捨てられる。
+    public mutating func invalidate(lost: Lost) {
+        pending.removeAll(where: \.isInput)
+        generation += 1
+        pending.append(.lost(lost))
+    }
+
+    /// 溜まっているものを、受け取った順にすべて取り出す。今の世代でない押下は捨てる。
+    public mutating func drainItems() -> [Item] {
         let current = generation
-        let out = pending.filter { !$0.isPress || $0.generation == current }.map(\.input)
+        let out: [Item] = pending.compactMap { e in
+            switch e {
+            case .input(let g, let isPress, let input): return !isPress || g == current ? .input(input) : nil
+            case .lost(let l): return .lost(l)
+            }
+        }
         pending.removeAll()
         return out
     }
+
+    /// 入力だけを取り出す（取りこぼしの目印は捨てる。目印を使わない呼び出し側用）。
+    public mutating func drain() -> [Input] {
+        drainItems().compactMap { if case .input(let i) = $0 { return i } else { return nil } }
+    }
 }
+
+extension GestureInbox.Item: Equatable where Input: Equatable, Lost: Equatable {}
 
 // MARK: - タップを止めるのは、止めた押下の離脱を受け取ってから（v0.4 第3回レビュー 中3）
 

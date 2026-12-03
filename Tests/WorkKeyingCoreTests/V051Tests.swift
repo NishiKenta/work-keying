@@ -4,7 +4,7 @@ import Testing
 @testable import WorkKeyingCore
 
 // v0.5.1: カーソル加速の実機バグ（2.0x が暴走・0.6x で止まる）の根本修正と、ショートカットの操作の追加
-// （おりょうさん要望: コピー・ペースト・カット、ミッションコントロール）。
+// （利用者の要望: コピー・ペースト・カット、ミッションコントロール）。
 
 private let display = CGRect(x: 0, y: 0, width: 1512, height: 982)
 

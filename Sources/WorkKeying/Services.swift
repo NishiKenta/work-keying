@@ -1077,6 +1077,12 @@ final class CommandKanaTap {
     private var source: CFRunLoopSource?
     private var detector = CommandKanaDetector()
     private(set) var isRunning = false
+    /// 持ち主が動かしている（start が成功し、stop していない）。作り直しに失敗してタップが無い間も true のまま、定期的な確認で
+    /// 作り直しを続ける（v0.6.1 第1回レビュー 中2）
+    private var wanted = false
+    /// 復旧（定期の確認・停止の通知）を1つずつ行う（どちらもメインで動くが、定期の確認が先に動かし直した後に遅れて届いた
+    /// 停止の通知で、候補をもう一度捨てない。v0.6.1 第3回レビュー 中1）
+    private let gate = TapRecoveryGate()
 
     static let shared = CommandKanaTap()
 
@@ -1105,11 +1111,21 @@ final class CommandKanaTap {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         isRunning = true
+        wanted = true
         return true
     }
 
     func stop() {
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        wanted = false
+        teardown()
+    }
+
+    /// 今のタップを外す（作り直しの前にも使う。wanted は変えない）。
+    private func teardown() {
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         tap = nil
         source = nil
@@ -1117,13 +1133,35 @@ final class CommandKanaTap {
         detector.reset()
     }
 
+    /// 止まっていたら動かし直す（v0.6.1。定期的な確認から呼ぶ）。止まっていた間の入力は取りこぼしているので、動かし直す前に
+    /// 候補を捨てる。再開・作り直しに失敗したら .failed（次の確認でもう一度試す。v0.6.1 第1回レビュー 中1・中2）。
+    @discardableResult
+    func recoverIfNeeded() -> TapRecoveryResult {
+        gate.recover(
+            probe: { (wanted: wanted, hasTap: tap != nil, isValid: tap.map { CFMachPortIsValid($0) } ?? false,
+                      isEnabled: tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false) },
+            reset: { _ = detector.handle(.tapDisabled, time: 0) },
+            reenable: {
+                guard let tap else { return false }
+                CGEvent.tapEnable(tap: tap, enable: true)
+                return CGEvent.tapIsEnabled(tap: tap)
+            },
+            recreate: {
+                teardown()
+                return start()
+            })
+    }
+
     private func handle(type: CGEventType, event: CGEvent) {
         let tapEvent: CommandKanaDetector.TapEvent
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            // 無効化中のイベントは失われているので、候補を捨ててから再開する
-            _ = detector.handle(.tapDisabled, time: 0)
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            // 無効化中のイベントは失われているので、候補を捨ててから再開する（定期の確認が先に動かし直していたら何もしない）
+            gate.disabledNotice(
+                isCurrent: { tap != nil },
+                isEnabled: { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? true },
+                reset: { _ = detector.handle(.tapDisabled, time: 0) },
+                reenable: { if let tap { CGEvent.tapEnable(tap: tap, enable: true) } })
             return
         case .flagsChanged:
             if event.getIntegerValueField(.eventSourceUserData) == KeySender.syntheticMark { return }

@@ -189,7 +189,7 @@ extension ShortcutAction.Kind {
 
     /// 「ルールを追加」・操作の選択に出す分類（v0.5.1 で編集〔コピー・ペースト・カット〕とミッションコントロールを追加）
     static let addableGroups: [(title: String, kinds: [ShortcutAction.Kind])] = [
-        ("アプリ・ウィンドウ", [.activateApp, .cycleApps, .missionControl]),
+        ("アプリ・ウィンドウ", [.activateApp, .cycleApps, .previousApp, .missionControl]),
         ("編集（コピー・ペースト・カット）", [.copy, .paste, .cut]),
         ("キー送出・音声入力", [.voiceInput, .sendKeys]),
         ("クリップボード履歴・スニペット", [.showPanel, .expandSnippet, .openSnippetFolder]),
@@ -212,6 +212,7 @@ extension ShortcutAction.Kind {
         case .copy, .paste, .cut: return .mint
         case .missionControl: return .gray
         case .toggleTodo: return .green
+        case .previousApp: return .orange
         }
     }
 }
@@ -518,6 +519,11 @@ struct ActionFields: View {
         case .missionControl:
             Section {
                 Text("ミッションコントロールを開きます（もう一度押すと閉じます）。macOS の ⌃↑ ショートカットを変更・無効にしていても動くよう、Mission Control.app を直接起動します。")
+                    .footnote()
+            }
+        case .previousApp:
+            Section {
+                Text("直前に使っていたアプリへ切り替えます。もう一度押すと元のアプリへ戻るので、2つのアプリを行き来できます（⌘Tab を1回押して離すのと同じ）。終了したアプリ・Work Keying 自身・メニューバーのアプリは飛ばします。設定画面やパネルから押したときは、最後に使っていたアプリへ戻ります。")
                     .footnote()
             }
         case .toggleTodo:

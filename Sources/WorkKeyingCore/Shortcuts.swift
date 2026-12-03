@@ -213,11 +213,14 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
     case missionControl
     /// ToDo パネルを開閉する（v0.6.0。もう一度押すと閉じる）
     case toggleTodo
+    /// 直前に使っていたアプリへ切り替える（v0.6.1。もう一度押すと元のアプリへ戻る。⌘Tab を1回押して離すのと同じ行き来）
+    case previousApp
 
     public enum Kind: String, CaseIterable, Sendable {
         case showPanel, openSnippetFolder, voiceInput, activateApp, cycleApps, openURL, sendKeys, screenshotToClipboard, toggleDictation, expandSnippet
         case copy, paste, cut, missionControl
         case toggleTodo
+        case previousApp
 
         public var label: String {
             switch self {
@@ -236,6 +239,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
             case .cut: return "カット（⌘X）"
             case .missionControl: return "ミッションコントロールを開く"
             case .toggleTodo: return "ToDo を開閉"
+            case .previousApp: return "前のアプリに戻る"
             }
         }
 
@@ -256,6 +260,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
             case .cut: return "scissors"
             case .missionControl: return "rectangle.3.group"
             case .toggleTodo: return "checklist"
+            case .previousApp: return "arrow.uturn.backward.square"
             }
         }
     }
@@ -277,6 +282,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .cut: return .cut
         case .missionControl: return .missionControl
         case .toggleTodo: return .toggleTodo
+        case .previousApp: return .previousApp
         }
     }
 
@@ -332,6 +338,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case sendKeySequence, openSnippetFolder
         case copy, paste, cut, missionControl
         case toggleTodo
+        case previousApp
     }
     private enum AppKeys: String, CodingKey { case bundleID, name, path }
     private enum SnippetKeys: String, CodingKey { case id }
@@ -352,6 +359,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .cut: self = .cut
         case .missionControl: self = .missionControl
         case .toggleTodo: self = .toggleTodo
+        case .previousApp: self = .previousApp
         case .activateApp:
             let a = try c.nestedContainer(keyedBy: AppKeys.self, forKey: .activateApp)
             self = .activateApp(bundleID: try a.decode(String.self, forKey: .bundleID), name: try a.decode(String.self, forKey: .name),
@@ -386,6 +394,7 @@ public enum ShortcutAction: Codable, Hashable, Sendable {
         case .cut: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .cut)
         case .missionControl: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .missionControl)
         case .toggleTodo: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .toggleTodo)
+        case .previousApp: _ = c.nestedContainer(keyedBy: ValueKeys.self, forKey: .previousApp)
         case .activateApp(let id, let name, let path):
             var a = c.nestedContainer(keyedBy: AppKeys.self, forKey: .activateApp)
             try a.encode(id, forKey: .bundleID)
@@ -449,6 +458,7 @@ public extension ShortcutAction.Kind {
         case .cut: return .cut
         case .missionControl: return .missionControl
         case .toggleTodo: return .toggleTodo
+        case .previousApp: return .previousApp
         }
     }
 }
@@ -519,6 +529,12 @@ public struct ShortcutBinding: Codable, Identifiable, Hashable, Sendable {
     /// v0.5.1 までの版では読めない項目（ToDo を開閉する操作）を使っているか（v0.6.0）。
     public var usesV06Features: Bool {
         if case .toggleTodo = action { return true }
+        return false
+    }
+
+    /// v0.6.0 までの版では読めない項目（前のアプリに戻る操作）を使っているか（v0.6.1）。
+    public var usesV061Features: Bool {
+        if case .previousApp = action { return true }
         return false
     }
 

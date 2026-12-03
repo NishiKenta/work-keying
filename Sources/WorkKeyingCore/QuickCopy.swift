@@ -205,12 +205,16 @@ public enum MenuBarState: Equatable, Sendable {
     case recording
     /// ショートカットを一時的に素通し中（キーは前面のアプリへそのまま届く。v0.4）
     case passThrough
+    /// ほかのアプリがキー入力を止めている（安全な入力の残留・キーボードの取り込み。v0.6.1）
+    case inputBlocked
 
-    /// 一時停止が最優先、次に素通し、録音（一時停止中・素通し中はキーを押し続けない）。
-    public static func resolve(paused: Bool, holdingVoiceKey: Bool, passThrough: Bool = false) -> MenuBarState {
+    /// 一時停止が最優先、次に素通し、録音、ほかのアプリによるキー入力の停止（一時停止中・素通し中はキーを押し続けない。
+    /// 利用者が自分で止めている状態を、ほかのアプリによる停止より先に出す）。
+    public static func resolve(paused: Bool, holdingVoiceKey: Bool, passThrough: Bool = false, inputBlocked: Bool = false) -> MenuBarState {
         if paused { return .paused }
         if passThrough { return .passThrough }
-        return holdingVoiceKey ? .recording : .normal
+        if holdingVoiceKey { return .recording }
+        return inputBlocked ? .inputBlocked : .normal
     }
 
     public var symbolName: String {
@@ -219,6 +223,7 @@ public enum MenuBarState: Equatable, Sendable {
         case .paused: return "pause.rectangle"
         case .recording: return "waveform.circle.fill"
         case .passThrough: return "arrow.uturn.right.square"
+        case .inputBlocked: return "exclamationmark.triangle"
         }
     }
 
@@ -228,6 +233,7 @@ public enum MenuBarState: Equatable, Sendable {
         case .paused: return "Work Keying（一時停止中）"
         case .recording: return "Work Keying（音声入力中）"
         case .passThrough: return "Work Keying（ショートカット素通し中）"
+        case .inputBlocked: return "Work Keying（ほかのアプリがキー入力を止めています）"
         }
     }
 }

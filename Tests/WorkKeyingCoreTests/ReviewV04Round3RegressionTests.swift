@@ -62,7 +62,7 @@ private struct Input: Equatable, Sendable {
 private struct Harness {
     let id = UUID()
     let style: TriggerStyle
-    var inbox = GestureInbox<[String], Input>(rules: [])
+    var inbox = GestureInbox<[String], Input, [String]>(rules: [])
     var machine = TriggerGestureMachine()
     var out: [TriggerGestureMachine.Output] = []
 
@@ -99,7 +99,7 @@ private struct Harness {
 struct ReviewV04R3GenerationTests {
     @Test("ルールか取り込むかどうかが変わるたびに世代が進む。変わらなければ進まない（前面のアプリの切り替えなど）")
     func generationAdvances() {
-        var inbox = GestureInbox<[String], Input>(rules: [])
+        var inbox = GestureInbox<[String], Input, [String]>(rules: [])
         #expect(inbox.update(rules: ["a"], enabled: true) == true)
         let g = inbox.generation
         #expect(inbox.update(rules: ["a"], enabled: true) == false)
@@ -153,7 +153,7 @@ struct ReviewV04R3GenerationTests {
 
     @Test("取り込むと決めたときの世代が今の世代と違う押下は捨てる（決めてから受信箱に入れるまでの間に変わった）")
     func staleGenerationPress() {
-        var inbox = GestureInbox<[String], Input>(rules: [])
+        var inbox = GestureInbox<[String], Input, [String]>(rules: [])
         _ = inbox.update(rules: ["a"], enabled: true)
         let decidedAt = inbox.generation
         _ = inbox.update(rules: ["b"], enabled: true)
@@ -204,7 +204,7 @@ struct ReviewV04R3OrderingTests {
 
     @Test("受信箱は受け取った順に返す（押した → 離した → 押した の順が入れ替わらない）")
     func drainKeepsOrder() {
-        var inbox = GestureInbox<[String], Input>(rules: [])
+        var inbox = GestureInbox<[String], Input, [String]>(rules: [])
         _ = inbox.update(rules: ["a"], enabled: true)
         let inputs = [Input(pressed: true, time: 1), Input(pressed: false, time: 1.1), Input(pressed: true, time: 1.2)]
         for i in inputs { inbox.append(i, isPress: i.pressed, generation: inbox.generation) }

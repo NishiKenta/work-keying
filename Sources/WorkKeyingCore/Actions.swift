@@ -509,6 +509,9 @@ public struct ShortcutTemplate: Identifiable, Sendable {
                              CycleApp(bundleID: "com.apple.Notes", name: "Notes"),
                              CycleApp(bundleID: "com.apple.Terminal", name: "Terminal"),
                          ])))] }),
+        ShortcutTemplate(id: "previous-app-f15", title: "前のアプリに戻る（F15）",
+                         detail: "F15 を押すたびに、直前に使っていたアプリと今のアプリを行き来します（⌘Tab を1回押して離すのと同じ）",
+                         make: { [ShortcutBinding(combo: KeyCombo(keyCode: 0x71), action: .previousApp)] }),
     ]
 
     /// テンプレートを既存の割り当ての後ろに足す。同じキーの割り当てが既にあるものは足さない。足した件数を返す。

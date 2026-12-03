@@ -22,6 +22,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 一時停止中（ショートカットを外し、クリップボードを取り込まない）。起動し直すと解除される
     private var isPaused = false
     private var pauseItem: NSMenuItem?
+    /// ほかのアプリがキー入力を止めているときの案内（v0.6.1。止められていないときは隠す）
+    private var inputHealthItem: NSMenuItem?
+    private var inputHealthSeparator: NSMenuItem?
     /// ショートカットの素通し（v0.4）。一定時間でもとに戻す
     private var passThroughItem: NSMenuItem?
     private var passThroughEnd: DispatchWorkItem?
@@ -86,11 +89,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GestureKeyTap.shared.onEvent = { [weak self] e in self?.handleKey(e.binding, pressed: e.pressed, now: e.time, origin: e.origin) }
         // ルールか、キーを取り込むかどうか（一時停止・素通し・キーの記録）が変わったら、待っている判定を捨てる
         GestureKeyTap.shared.onInvalidate = { [weak self] in self?.invalidateGestures() }
+        // タップが止まっていた: 押していたキーを離し、待っているダブルタップ・長押しの判定とタイマーをすべて捨てる
+        // （離した後の1回目の押下を待っている判定も、止まっていた間の2回目を取りこぼしているので捨てる。v0.6.1 第1回レビュー 中1）。
+        // onEvent と同じく drain の中で受け取った順に呼ばれるので、動かし直した後の入力・時間切れの判定より必ず先に処理される
+        // （v0.6.1 第2回レビュー 中1）
         GestureKeyTap.shared.onLost = { [weak self] bindings in
             for b in bindings {
                 KeyOutput.shared.release(owner: b.id)
                 self?.resetGesture(b.id)
             }
+            self?.invalidateGestures()
         }
         // 一時停止・素通し・キーの記録の間は、カーソル速度のトリガーキーも止めない（入力を奪う範囲をそろえる）
         HotKeyCenter.shared.onCaptureChange = { capture in CursorSpeedTap.shared.setKeyCapture(capture) }
@@ -105,6 +113,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { HotKeyCenter.shared.sync() }
+        }
+        // 「前のアプリに戻る」の履歴（v0.6.1。見本データでも追う。キーは奪わない）
+        PreviousAppService.shared.start()
+        // 安全な入力の残留・キーボードの取り込みの検知と、止まったイベントタップの復旧（v0.6.1。見本データではタップを使わない）
+        if !demo {
+            InputHealthMonitor.shared.onChange = { [weak self] in self?.updateStatusIcon() }
+            InputHealthMonitor.shared.start()
         }
         panel.state.clipboardState = { [weak monitor] in monitor?.clipboardTextState() ?? .unstable }
         model.onImagesInvalidated = { [weak monitor] in monitor?.invalidatePendingImages() }
@@ -452,6 +467,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MissionControl.open { error in Toast.show(error, symbol: "exclamationmark.triangle.fill") }
         case .toggleTodo:
             todoPanel.toggle()
+        case .previousApp:
+            panel.hide(animated: false)
+            PreviousAppService.shared.switchBack()
         }
     }
 
@@ -578,6 +596,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         updateStatusIcon()
         let menu = NSMenu()
+        // ほかのアプリがキー入力を止めているときだけ、いちばん上に案内を出す（選ぶと詳しい説明と直し方）
+        let health = NSMenuItem(title: "", action: #selector(showInputHealth), keyEquivalent: "")
+        health.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
+        health.isHidden = true
+        menu.addItem(health)
+        inputHealthItem = health
+        let healthSeparator = NSMenuItem.separator()
+        healthSeparator.isHidden = true
+        menu.addItem(healthSeparator)
+        inputHealthSeparator = healthSeparator
         let open = NSMenuItem(title: "パネルを開く", action: #selector(openPanel), keyEquivalent: "")
         open.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
         menu.addItem(open)
@@ -700,8 +728,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// メニューバーのアイコンを今の状態（通常 / 一時停止 / 録音中）に合わせる。SF Symbols のモノクロのテンプレート画像。
     private func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
+        let health = InputHealthMonitor.shared
         let state = MenuBarState.resolve(paused: isPaused, holdingVoiceKey: KeyOutput.shared.isHolding,
-                                         passThrough: HotKeyCenter.shared.isPassThrough)
+                                         passThrough: HotKeyCenter.shared.isPassThrough, inputBlocked: health.status.isBlocking)
         let img = NSImage(systemSymbolName: state.symbolName, accessibilityDescription: state.accessibilityLabel)
         img?.isTemplate = true
         button.image = img
@@ -712,6 +741,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         passThroughItem?.state = passing ? .on : .off
         passThroughItem?.title = passing ? "素通しを終了（ショートカットを再開）" : "ショートカットを \(Self.passThroughMinutes) 分間素通し"
         passThroughItem?.isEnabled = !isPaused
+        let healthTitle = health.menuTitle
+        inputHealthItem?.title = healthTitle ?? ""
+        inputHealthItem?.toolTip = healthTitle == nil ? nil : health.detail
+        inputHealthItem?.isHidden = healthTitle == nil
+        inputHealthSeparator?.isHidden = healthTitle == nil
+    }
+
+    /// キー入力を止めているアプリと、直し方を説明する（メニューの案内を選んだとき）。
+    @objc private func showInputHealth() {
+        let health = InputHealthMonitor.shared
+        health.check()
+        guard let title = health.menuTitle else {
+            HUD.success("キー入力を止めているアプリはありません", symbol: "checkmark.circle.fill")
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = health.status.isBlocking ? .warning : .informational
+        alert.messageText = title.replacingOccurrences(of: "⚠︎ ", with: "")
+        alert.informativeText = health.detail
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     /// ショートカットの素通し: すべてのホットキーを外し、同じキーを前面のアプリ（Claude Desktop など）へそのまま届ける。

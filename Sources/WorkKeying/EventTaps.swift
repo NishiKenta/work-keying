@@ -7,17 +7,47 @@ import WorkKeyingCore
 /// CGEventTap を専用スレッドの RunLoop に置く（メインスレッドが忙しくてもキー・マウスを待たせない）。
 /// handler は専用スレッドで呼ばれ、false を返すとイベントを止める。無効化（時間切れ・利用者の入力）は自分で再開し、
 /// handler にも `.tapDisabledByTimeout` などとして渡す（取りこぼした離脱の扱いを各機能が決める）。
+///
+/// タップは作るたびに世代（Session）を持つ（v0.6.1 第1回レビュー 中1）。作り直した後に古いタップの呼び出しが届いても、
+/// 今の世代でなければ何もしない（新しいタップを再開したり、新しい入力として handler に渡したりしない）。
 final class EventTapThread: @unchecked Sendable {
-    typealias Handler = @Sendable (CGEventType, CGEvent) -> Bool
+    /// 3つ目の引数は、呼び出し元のタップの世代（Core の TapSessionToken）。handler は状態を変える前に、状態を守るロックの中で
+    /// `isCurrent()` を確かめるか、処理全体を `whileCurrent` の中で行う（その間はタップを外せない。v0.6.1 第4回〜第6回レビュー 中1）。
+    /// 復旧の後始末など、タップの呼び出しでないときは `.always`
+    typealias Handler = @Sendable (CGEventType, CGEvent, _ session: TapSessionToken) -> Bool
+
+    /// タップ1つ分（コールバックの userInfo。タップのスレッドが終わるまで、そのスレッドが保持する）
+    private final class Session: @unchecked Sendable {
+        let owner: EventTapThread
+        let id: Int
+        let port: CFMachPort
+        init(owner: EventTapThread, id: Int, port: CFMachPort) {
+            self.owner = owner
+            self.id = id
+            self.port = port
+        }
+    }
 
     private let lock = NSLock()
+    /// 復旧（定期の確認・停止の通知）と、動かし始め・止めるを1つずつ行う（v0.6.1 第3回レビュー 中1）。
+    /// 取る順は gate → lock（lock を持ったまま gate を取らない）
+    private let gate = TapRecoveryGate()
     private let name: String
     private var tap: CFMachPort?
+    /// タップの世代。タップを外す（retire）のと、handler の whileCurrent の中の処理を交差させない（v0.6.1 第6回レビュー 中1）。
+    /// 取る順は lock → fence・fence → 各機能の状態のロック（fence を持ったまま lock を取らない）
+    private let fence = TapSessionFence()
     private var runLoop: CFRunLoop?
     private var handler: Handler?
+    /// 持ち主が動かしている（start が成功し、stop していない）。作り直しに失敗してタップが無い間も true のまま、
+    /// 定期的な確認で作り直しを続ける（v0.6.1 第1回レビュー 中2）
+    private var wanted = false
+    /// 作り直すときのために、最後に動かしたタップの場所・種類（v0.6.1）
+    private var config: (location: CGEventTapLocation, types: [CGEventType])?
 
     init(name: String) { self.name = name }
 
+    /// タップがあるか（作り直しに失敗している間は false）
     var isRunning: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -26,35 +56,56 @@ final class EventTapThread: @unchecked Sendable {
 
     /// タップを作って専用スレッドで動かす。作れなければ（アクセシビリティが未許可など）false。
     func start(location: CGEventTapLocation, types: [CGEventType], handler: @escaping Handler) -> Bool {
-        if isRunning { return true }
+        gate.exclusive {
+            if isRunning { return true }
+            guard launch(location: location, types: types, handler: handler) else { return false }
+            lock.lock()
+            wanted = true
+            lock.unlock()
+            return true
+        }
+    }
+
+    private func launch(location: CGEventTapLocation, types: [CGEventType], handler: @escaping Handler) -> Bool {
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        let me = Unmanaged.passUnretained(self).toOpaque()
+        // userInfo は、作ってから決まるタップ（port）を持つ Session にしたいので、箱を先に作って後から入れる
+        let box = SessionBox()
+        let info = Unmanaged.passUnretained(box).toOpaque()
         guard let port = CGEvent.tapCreate(
             tap: location, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
             callback: { _, type, event, info in
                 guard let info else { return Unmanaged.passUnretained(event) }
-                let t = Unmanaged<EventTapThread>.fromOpaque(info).takeUnretainedValue()
-                return t.dispatch(type, event) ? Unmanaged.passUnretained(event) : nil
+                let box = Unmanaged<SessionBox>.fromOpaque(info).takeUnretainedValue()
+                guard let session = box.session else { return Unmanaged.passUnretained(event) }
+                return session.owner.dispatch(session, type, event) ? Unmanaged.passUnretained(event) : nil
             },
-            userInfo: me
+            userInfo: info
         ) else { return false }
         let ready = DispatchSemaphore(value: 0)
+        let id = fence.begin()
         lock.lock()
+        let session = Session(owner: self, id: id, port: port)
+        box.session = session
         tap = port
         self.handler = handler
+        config = (location, types)
         lock.unlock()
-        let t = Thread { [self] in
+        // スレッドが box を保持する（RunLoop を抜けるまで、このタップのコールバックが box を使う）
+        // port（CFMachPort）は Sendable でないので、Session 経由で渡す
+        let t = Thread { [self, box, session] in
             lock.lock()
             let rl = CFRunLoopGetCurrent()
-            runLoop = rl
-            let source = tap.map { CFMachPortCreateRunLoopSource(nil, $0, 0) }
+            let current = fence.isCurrent(session.id)
+            if current { runLoop = rl }
+            let source = current ? CFMachPortCreateRunLoopSource(nil, session.port, 0) : nil
             if let source { CFRunLoopAddSource(rl, source, .commonModes) }
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            if current { CGEvent.tapEnable(tap: session.port, enable: true) }
             lock.unlock()
             ready.signal()
             guard let source else { return }
             CFRunLoopRun()
             CFRunLoopRemoveSource(rl, source, .commonModes)
+            withExtendedLifetime(box) {}
         }
         t.name = name
         t.qualityOfService = .userInteractive
@@ -63,14 +114,33 @@ final class EventTapThread: @unchecked Sendable {
         return true
     }
 
-    /// タップを外してスレッドを終える。
+    /// コールバックの userInfo（Session はタップを作った後に入れる）
+    private final class SessionBox: @unchecked Sendable {
+        var session: Session?
+    }
+
+    /// タップを外してスレッドを終える（持ち主が止める。定期的な確認でも作り直さない）。
     func stop() {
+        gate.exclusive {
+            lock.lock()
+            wanted = false
+            handler = nil
+            config = nil
+            lock.unlock()
+            teardown()
+        }
+    }
+
+    /// 今のタップを外す（作り直しの前にも使う。handler・config・wanted は変えない）。
+    private func teardown() {
+        // 外したタップの、まだ届いていない呼び出しを古い世代にする。古いタップの呼び出しが whileCurrent の中で処理している
+        // 間（カーソルを動かしている途中など）は、終わるまで待ってから古くする（v0.6.1 第6回レビュー 中1）
+        fence.retire()
         lock.lock()
         let port = tap
         let rl = runLoop
         tap = nil
         runLoop = nil
-        handler = nil
         lock.unlock()
         if let port {
             CGEvent.tapEnable(tap: port, enable: false)
@@ -79,15 +149,79 @@ final class EventTapThread: @unchecked Sendable {
         if let rl { CFRunLoopStop(rl) }
     }
 
-    private func dispatch(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    /// 止まっていないかを確かめ、止まっていれば動かし直す（v0.6.1。定期的な確認から呼ぶ）。
+    ///
+    /// OS がタップを止めたときは通知（.tapDisabledByTimeout など）を受けてすぐ再開しているが、安全な入力（パスワード欄など）の
+    /// 間は再開が効かず、その後に通知が来ないまま止まり続けることがある。タップそのものが無効になっていた・前回の作り直しに
+    /// 失敗して無いときは作り直す。
+    ///
+    /// 止まっていた間の入力は取りこぼしているので、動かし直す**前に** handler へ .tapDisabledByUserInput として渡し、
+    /// 押している扱いのキー・受け取り済みの入力を捨てる（動かし直した後に届いた新しい押下を捨てない。v0.6.1 第1回レビュー 中1）。
+    /// 再開・作り直しに失敗したら .failed（次の確認でもう一度試す。v0.6.1 第1回レビュー 中2）。
+    ///
+    /// 判定 → 入力の状態を捨てる → 動かし直す、は停止の通知の処理（dispatch）と同じゲートの中で行い、ゲートを取ってから状態を
+    /// 読み直す。専用スレッドが停止の通知で先に動かし直していれば何もしない（二重に入力の状態を捨てて、動かし直した後に届いた
+    /// 入力を捨てない。v0.6.1 第3回レビュー 中1）。
+    @discardableResult
+    func recoverIfNeeded() -> TapRecoveryResult {
+        gate.recover(
+            probe: {
+                lock.lock()
+                defer { lock.unlock() }
+                return (wanted: wanted, hasTap: tap != nil, isValid: tap.map { CFMachPortIsValid($0) } ?? false,
+                        isEnabled: tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false)
+            },
+            reset: {
+                // 先に入力の状態を捨てる（このときタップは止まっているか無いので、新しい入力とは混ざらない）
+                lock.lock()
+                let h = handler
+                lock.unlock()
+                if let h, let e = CGEvent(source: nil) { _ = h(.tapDisabledByUserInput, e, .always) }
+            },
+            reenable: {
+                lock.lock()
+                let port = tap
+                lock.unlock()
+                guard let port else { return false }
+                CGEvent.tapEnable(tap: port, enable: true)
+                return CGEvent.tapIsEnabled(tap: port)
+            },
+            // 作り直すときは、入力の状態を捨てる前に今のタップを外す（世代を古くする）。外す前に古いタップが記録した入力は
+            // 捨てる側に入り、外した後の古いタップの呼び出しは記録の時点の世代の確認で捨てられる（v0.6.1 第4回レビュー 中1）
+            retire: { teardown() },
+            recreate: {
+                lock.lock()
+                let cfg = config
+                let h = handler
+                lock.unlock()
+                guard let cfg, let h else { return false }
+                return launch(location: cfg.location, types: cfg.types, handler: h)
+            })
+    }
+
+    private func dispatch(_ session: Session, _ type: CGEventType, _ event: CGEvent) -> Bool {
+        // 止められた通知: 入力の状態を捨ててから再開する（再開後の入力を捨てる対象に含めない）。定期の確認と同じゲートの中で、
+        // 今のタップの通知か・まだ止まっているかを確かめ、定期の確認が先に動かし直していれば何もしない（v0.6.1 第3回レビュー 中1）
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            gate.disabledNotice(
+                isCurrent: { fence.isCurrent(session.id) },
+                isEnabled: { CGEvent.tapIsEnabled(tap: session.port) },
+                reset: {
+                    lock.lock()
+                    let h = handler
+                    lock.unlock()
+                    _ = h?(type, event, .always)
+                },
+                reenable: { CGEvent.tapEnable(tap: session.port, enable: true) })
+            return true
+        }
         lock.lock()
         let h = handler
-        let port = tap
         lock.unlock()
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput, let port {
-            CGEvent.tapEnable(tap: port, enable: true)
-        }
-        return h?(type, event) ?? true
+        // 外したタップ（作り直す前の世代）の呼び出しは、何もせずに通す
+        guard fence.isCurrent(session.id) else { return true }
+        // handler が状態を変える瞬間にも、この呼び出しのタップがまだ現行かを確かめられるようにする
+        return h?(type, event, TapSessionToken(fence: fence, id: session.id)) ?? true
     }
 }
 
@@ -116,7 +250,9 @@ final class GestureKeyTap {
 
     /// 押した・離した（メインスレッドで、タップが受け取った順に呼ぶ）
     var onEvent: ((Event) -> Void)?
-    /// タップが無効化され、離脱を取りこぼした可能性がある（押していた扱いのルール）
+    /// タップが止まり、入力を取りこぼした可能性がある（押していた扱いのルール。空でも呼ぶ。待っているダブルタップの
+    /// 1回目・長押しの判定も捨てる。v0.6.1 第1回レビュー 中1）。onEvent と同じく drain の中で、受け取った順に呼ぶ
+    /// （動かし直した後の入力・時間切れの判定より必ず先。v0.6.1 第2回レビュー 中1）
     var onLost: (([ShortcutBinding]) -> Void)?
     /// ルールか、キーを取り込むかどうかが変わった（待っている判定とタイマーを捨てる）
     var onInvalidate: (() -> Void)?
@@ -125,6 +261,15 @@ final class GestureKeyTap {
     private let state = GestureTapState()
 
     var isRunning: Bool { thread.isRunning }
+
+    /// 止まっていたら動かし直す（v0.6.1。取りこぼした入力は onLost で知らせる）。後始末は受信箱の列に入っているので、
+    /// ここですぐ取り出して処理する（動かし直した後の入力より先。v0.6.1 第2回レビュー 中1）
+    @discardableResult
+    func recoverIfNeeded() -> TapRecoveryResult {
+        let result = thread.recoverIfNeeded()
+        if result != .none { drain() }
+        return result
+    }
 
     /// ルールと前面のアプリを更新する。ルールがあればタップを入れる（作れなければ false）。enabled が false の間は新しい押下を取り込まない。
     /// ルールか enabled が変わったら世代が進み、変わる前に取り込んだ押下は捨てられる（onInvalidate で待っている判定も捨てる）。
@@ -138,15 +283,22 @@ final class GestureKeyTap {
         }
         if thread.isRunning { return true }
         let state = self.state
-        return thread.start(location: .cghidEventTap, types: [.keyDown, .keyUp]) { type, event in
-            state.handle(type: type, event: event)
+        return thread.start(location: .cghidEventTap, types: [.keyDown, .keyUp]) { type, event, session in
+            state.handle(type: type, event: event, session: session)
         }
     }
 
-    /// タップが受け取った入力を、受け取った順にすべて処理する。時間切れの判定の前にも必ず呼ぶ
-    /// （受け取り済みの入力より先に、時間切れを確定させない。v0.4 第3回レビュー 中2）。
+    /// タップが受け取った入力と取りこぼしを、受け取った順にすべて処理する。時間切れの判定の前にも必ず呼ぶ
+    /// （受け取り済みの入力より先に、時間切れを確定させない。v0.4 第3回レビュー 中2）。取りこぼしの後始末もここでだけ行う
+    /// （別のキューで知らせると、時間切れのタイマーが先に drain して、動かし直した後の入力を後始末が捨てることがある。
+    /// v0.6.1 第2回レビュー 中1）。
     func drain() {
-        for e in state.drain() { onEvent?(e) }
+        for item in state.drain() {
+            switch item {
+            case .input(let e): onEvent?(e)
+            case .lost(let bindings): onLost?(bindings)
+            }
+        }
         // ルールが無くなり、止めた押下の離脱もすべて受け取ったらタップを外す
         if !state.hasRules, state.isIdle { thread.stop() }
     }
@@ -156,17 +308,24 @@ final class GestureKeyTap {
         DispatchQueue.main.async { MainActor.assumeIsolated { GestureKeyTap.shared.drain() } }
     }
 
-    fileprivate nonisolated static func lost(_ b: [ShortcutBinding]) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { GestureKeyTap.shared.onLost?(b) } }
-    }
 }
 
 /// キー入力を受け取るアプリを、その場で OS に問い合わせる（キーイベント自体に宛先が付いていないときだけ使う）。
 enum FocusedApp {
     /// キーボードフォーカスのあるアプリのプロセス ID（アクセシビリティの問い合わせ。分からなければ nil）
+    /// 問い合わせの待ち時間の上限（v0.6.1）。ダブルタップ・長押しのタップの中からも呼ぶので、応答の遅いアプリ（リモート
+    /// デスクトップの画面を出している Chrome など）で既定の 6 秒待つと、タップが時間切れで止まり、キー入力全体が遅れる。
+    /// 上限を過ぎたら分からないものとして扱う（押下を取り込まず、キーはそのまま届く）。システム全体の要素に設定した上限は、
+    /// Work Keying のアクセシビリティの問い合わせ全体の既定になる（ほかの問い合わせは要素ごとに、これより短い上限を設定している）。
+    static let timeout: Float = 0.25
+
+    /// 上限を設定できなかったときは問い合わせない（既定の 6 秒待つおそれがあるため、分からないものとして扱う。
+    /// v0.6.1 第1回レビュー 軽微8）。上限は1回の問い合わせの待ち時間の目安で、タップの呼び出し全体の時間を保証するものではない。
     static func pid() -> Int32? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &value) == .success,
+        let systemWide = AXUIElementCreateSystemWide()
+        guard AXUIElementSetMessagingTimeout(systemWide, timeout) == .success else { return nil }
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID()
         else { return nil }
         var pid: pid_t = 0
@@ -189,7 +348,7 @@ final class GestureTapState: @unchecked Sendable {
     /// 通知で知っている前面のアプリ（アプリ別の有効範囲の判定と、押下の宛先との照合に使う。押下の宛先そのものには使わない）
     private var front: (bundleID: String?, pid: Int32) = (nil, 0)
     private var capture = KeyCaptureState<Captured>()
-    private var inbox = GestureInbox<[ShortcutBinding], GestureKeyTap.Event>(rules: [])
+    private var inbox = GestureInbox<[ShortcutBinding], GestureKeyTap.Event, [ShortcutBinding]>(rules: [])
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     var isIdle: Bool {
@@ -219,20 +378,27 @@ final class GestureTapState: @unchecked Sendable {
         return inbox.update(rules: rules.filter(\.usesEventTap), enabled: enabled)
     }
 
-    /// 受け取った入力を、受け取った順にすべて取り出す（今の世代でない押下は捨てられる）。
-    func drain() -> [GestureKeyTap.Event] {
+    /// 受け取った入力と取りこぼしを、受け取った順にすべて取り出す（今の世代でない押下は捨てられる）。
+    func drain() -> [GestureInbox<[ShortcutBinding], GestureKeyTap.Event, [ShortcutBinding]>.Item] {
         lock.lock()
         defer { lock.unlock() }
-        return inbox.drain()
+        return inbox.drainItems()
     }
 
-    func handle(type: CGEventType, event: CGEvent) -> Bool {
+    /// session は、この呼び出しのタップの世代。状態を変える・止めるかを決める前に、状態を守るロックの中で isCurrent() を確かめ、
+    /// 古いタップからの呼び出しなら状態に一切触れずに通す（v0.6.1 第4回・第5回レビュー 中1。取る順は state の lock →
+    /// タップの lock。逆の順に取る所は無い）
+    func handle(type: CGEventType, event: CGEvent, session: TapSessionToken = .always) -> Bool {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            // 止まっていた間の入力は取りこぼしている。押下を止めたキーの記録と、まだ取り出していない入力（古い世代の押下）を
+            // 捨てる。押していたキーが無くても知らせる（離した後のダブルタップの1回目を待っている判定も捨てる。v0.6.1 第1回レビュー 中1）
+            // 後始末は受信箱の列に入れ、メインスレッドの drain で入力と同じ順に処理する（v0.6.1 第2回レビュー 中1）
             lock.lock()
             let lost = capture.reset().map(\.binding)
+            inbox.invalidate(lost: lost)
             lock.unlock()
-            if !lost.isEmpty { GestureKeyTap.lost(lost) }
+            GestureKeyTap.inputArrived()
             return true
         case .keyDown, .keyUp:
             // Work Keying が送ったキー（送り直した単押しを含む）は取り込まない
@@ -241,18 +407,24 @@ final class GestureTapState: @unchecked Sendable {
             let time = EventTime.seconds(fromTimestamp: event.timestamp, now: ProcessInfo.processInfo.systemUptime,
                                          machNumer: Self.timebase.numer, machDenom: Self.timebase.denom)
             let code = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
-            return type == .keyDown ? keyDown(code, event: event, time: time) : keyUp(code, time: time)
+            return type == .keyDown ? keyDown(code, event: event, time: time, session: session)
+                : keyUp(code, time: time, session: session)
         default:
             return true
         }
     }
 
     /// 押下。通すなら true、止めるなら false。
-    private func keyDown(_ code: UInt32, event: CGEvent, time: TimeInterval) -> Bool {
+    private func keyDown(_ code: UInt32, event: CGEvent, time: TimeInterval, session: TapSessionToken) -> Bool {
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let mods = KeyEventFlags.carbonModifiers(cgFlags: event.flags.rawValue)
         // 1. 今のルールで取り込む候補か（その時点の世代・通知で知っている前面のアプリと一緒に読む）
         lock.lock()
+        // 古いタップからの呼び出しは、問い合わせもせずそのまま通す（v0.6.1 第5回レビュー 中1）
+        guard session.isCurrent() else {
+            lock.unlock()
+            return true
+        }
         let generation = inbox.generation
         let notified = front
         let rule = inbox.enabled && !isRepeat
@@ -265,9 +437,13 @@ final class GestureTapState: @unchecked Sendable {
             PressOrigin.confirmed(eventTarget: target, queried: FocusedApp.pid, notifiedFront: notified.pid, ownPID: ownPID)
                 .map { Captured(binding: rule, origin: $0, generation: generation) }
         }
-        // 3. 取り込みの記録と受信箱への追加は、同じロックの中で行う（メインスレッドが取り出すときに、片方だけにならない）
+        // 3. 取り込みの記録と受信箱への追加は、同じロックの中で行う（メインスレッドが取り出すときに、片方だけにならない）。
+        //    2 の問い合わせを待つ間に世代が進んでいたら（タップが止まって後始末した・ルールが変わった）取り込まず、キーは
+        //    そのまま届ける（後始末の後に、古い押下を取り込み直さない。v0.6.1 第2回レビュー 中1）。
+        //    この呼び出しのタップが作り直しで外されていたら、状態に一切触れずに通す（入口で確かめた後に外されることがある。
+        //    取り込み中のキーの繰り返しとして止めることもしない。第4回・第5回レビュー 中1）
         lock.lock()
-        let result = capture.keyDown(code, enabled: captured != nil) { captured }
+        let result = capture.keyDown(code, fromCurrentTap: session.isCurrent(), enabled: captured != nil && inbox.isCurrent(generation)) { captured }
         if case .captured(let c) = result {
             inbox.append(.init(binding: c.binding, pressed: true, time: time, origin: c.origin), isPress: true, generation: c.generation)
         }
@@ -282,9 +458,10 @@ final class GestureTapState: @unchecked Sendable {
     }
 
     /// 離脱。押下を止めたキーの離脱だけを止める。
-    private func keyUp(_ code: UInt32, time: TimeInterval) -> Bool {
+    private func keyUp(_ code: UInt32, time: TimeInterval, session: TapSessionToken) -> Bool {
         lock.lock()
-        let result = capture.keyUp(code)
+        // 古いタップからの離脱は、今のタップが止めている押下の記録を解かずに通す（v0.6.1 第5回レビュー 中1）
+        let result = capture.keyUp(code, fromCurrentTap: session.isCurrent())
         if case .released(let c) = result {
             inbox.append(.init(binding: c.binding, pressed: false, time: time, origin: c.origin), isPress: false, generation: c.generation)
         }

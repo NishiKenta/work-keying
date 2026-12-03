@@ -563,14 +563,14 @@ struct V06CompatTests {
         #expect(parsed.bindings.map(\.action) == [.toggleTodo])
         let plan = SettingsTransfer.plan(parsed, current: AppSettings(), currentSnippets: [], mode: .merge)
         #expect(plan.bindings.contains { $0.action == .toggleTodo })
-        // 形式 6 以降（未来の版）は読まない
-        let future = #"{"format":"work-keying.settings-export","formatVersion":6,"appVersion":"9","exportedAt":"2026-12-01T00:00:00Z","bindings":[],"snippets":[]}"#
-        #expect(SettingsTransfer.parse(Data(future.utf8)) == .failure(.unsupportedVersion(6)))
+        // 今の形式より新しい（未来の版の）ファイルは読まない（v0.6.1 で形式 6〔前のアプリに戻る〕を追加したので 7 で確かめる）
+        let future = #"{"format":"work-keying.settings-export","formatVersion":7,"appVersion":"9","exportedAt":"2026-12-01T00:00:00Z","bindings":[],"snippets":[]}"#
+        #expect(SettingsTransfer.parse(Data(future.utf8)) == .failure(.unsupportedVersion(7)))
     }
 
-    @Test("設定: 形式 6。ToDo の項目の無い v0.5.1 の設定は既定値（ローカル・ボタンと件数は ON）で読む")
+    @Test("設定: 形式 6 以上（v0.6.1 で 7）。ToDo の項目の無い v0.5.1 の設定は既定値（ローカル・ボタンと件数は ON）で読む")
     func settingsCompat() throws {
-        #expect(AppSettings.currentVersion == 6)
+        #expect(AppSettings.currentVersion >= 6)
         let old = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"version":5,"bindings":[],"autoPaste":false}"#.utf8))
         #expect(old.todo == TodoSettings())
         #expect(old.todo.showsMenuBarButton && old.todo.showsBadge && !old.todo.markdownSyncEnabled)
@@ -584,7 +584,7 @@ struct V06CompatTests {
         #expect(back.todo == s.todo)
     }
 
-    @Test("v0.5.1 の設定は移行前に複製してから形式 6 で保存する。形式 7（未来）は上書きしない")
+    @Test("v0.5.1 の設定は移行前に複製してから今の形式で保存する。今より新しい形式（未来）は上書きしない")
     func migration() throws {
         let root = v06TempDir("migrate")
         defer { try? fm.removeItem(at: root) }
@@ -592,8 +592,8 @@ struct V06CompatTests {
         try Data(#"{"version":5,"bindings":[],"historyLimit":400}"#.utf8).write(to: store.paths.settings)
         let st = StartupState.resolve(settings: store.loadSettings(), history: store.loadHistory(), snippets: store.loadSnippets())
         #expect(st.settingsMigratedFrom == 5 && st.saveSettingsNow && st.settingsWritable)
-        #expect(st.settings.version == 6 && st.settings.todo == TodoSettings())
-        try Data(#"{"version":7,"bindings":[]}"#.utf8).write(to: store.paths.settings)
+        #expect(st.settings.version == AppSettings.currentVersion && st.settings.todo == TodoSettings())
+        try Data(#"{"version":\#(AppSettings.currentVersion + 1),"bindings":[]}"#.utf8).write(to: store.paths.settings)
         let future = StartupState.resolve(settings: store.loadSettings(), history: store.loadHistory(), snippets: store.loadSnippets())
         #expect(future.settingsFromNewerVersion && !future.settingsWritable)
     }

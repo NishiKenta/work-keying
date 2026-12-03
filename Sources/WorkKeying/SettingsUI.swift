@@ -1123,6 +1123,7 @@ struct ClipboardPane: View {
 
 struct PermissionsPane: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var inputHealth = InputHealthMonitor.shared
     @StateObject private var _trusted = Box<Bool>(Permissions.accessibilityTrusted)
     private var trusted: Bool { get { _trusted.value } nonmutating set { _trusted.value = newValue } }
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -1157,6 +1158,24 @@ struct PermissionsPane: View {
                 }
             } header: { Text("必要な権限") } footer: {
                 Text("履歴・スニペットはクリップボードへコピーするだけなので、権限は要りません。Work Keying がほかのアプリへキー（⌘V など）を送って貼り付けることはありません。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Section {
+                HStack(alignment: .top, spacing: 12) {
+                    let status = inputHealth.status
+                    Image(systemName: status == .ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 22))
+                        .foregroundStyle(status == .ok ? .green : (status.isBlocking ? .orange : .secondary))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(inputHealth.menuTitle?.replacingOccurrences(of: "⚠︎ ", with: "") ?? "キー入力を止めているアプリはありません")
+                        Text(inputHealth.detail).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } header: { Text("キー入力の状態") } footer: {
+                Text("パスワード欄の「安全な入力」や、仮想マシン・リモートデスクトップのキーボードの取り込みで、Work Keying のショートカットが効かなくなることがあります。2 秒ごとに確かめ、原因のアプリと直し方をここ・メニューバーに出します。止まったキーの監視は自動で動かし直します\(inputHealth.tapRecoveries > 0 ? "（これまでに \(inputHealth.tapRecoveries) 回）" : "")\(inputHealth.tapRecoveryFailures > 0 ? "。動かし直せなかったことが \(inputHealth.tapRecoveryFailures) 回あり、2 秒ごとにもう一度試しています（続くときはアクセシビリティの許可を確かめてください）" : "")。画面のロック中は確かめません。")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)

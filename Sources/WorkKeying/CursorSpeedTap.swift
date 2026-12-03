@@ -64,14 +64,31 @@ final class CursorSpeedTap: ObservableObject {
         let engine = self.engine
         guard thread.start(location: .cgSessionEventTap,
                            types: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .flagsChanged, .keyDown, .keyUp],
-                           handler: { type, event in engine.handle(type: type, event: event) })
+                           handler: { type, event, session in engine.handle(type: type, event: event, session: session) })
         else { return false }
-        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
-                                                                queue: .main) { [engine] _ in
-            engine.update(displays: CursorSpeedTap.activeDisplays())
+        // 作り直しに失敗した後に apply で動かし直したときも、画面の変化の監視を二重に入れない
+        if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
+                                                                    queue: .main) { [engine] _ in
+                engine.update(displays: CursorSpeedTap.activeDisplays())
+            }
         }
         isRunning = true
         return true
+    }
+
+    /// 止まっていたら動かし直す（v0.6.1。押している扱いのキーは捨てる＝通常の速さに戻る）。
+    /// 作り直しに失敗したら isRunning を false にする（表示を実態に合わせる。次の確認・設定の反映でもう一度作る。
+    /// v0.6.1 第1回レビュー 中2）
+    @discardableResult
+    func recoverIfNeeded() -> TapRecoveryResult {
+        let result = thread.recoverIfNeeded()
+        if result != .none {
+            let running = thread.isRunning
+            if isRunning != running { isRunning = running }
+            if !running { setActive(nil) }
+        }
+        return result
     }
 
     /// 設定画面のテスト表示（押している扱いのキー・倍率を掛けたイベントの数・最後に見たキー）。動いていなければ nil
@@ -200,7 +217,17 @@ final class CursorSpeedEngine: @unchecked Sendable {
     }
 
     /// イベントを処理する（移動のイベントは位置をその場で書き換える）。止めるイベントなら false。専用スレッドで呼ばれる。
-    func handle(type: CGEventType, event: CGEvent) -> Bool {
+    ///
+    /// session は呼び出し元のタップの世代。世代の確認から、状態の変更・止めるかの判定・カーソルの移動・イベントの書き換えまでを
+    /// すべて session.whileCurrent の中で行う（その間はタップを外せないので、確認した直後に外されて古いタップの呼び出しが
+    /// カーソルを動かすことが無い）。古いタップ（外した・作り直した後の世代）からの呼び出しなら、状態に一切触れずに通す
+    /// （v0.6.1 第5回・第6回レビュー 中1）。ロックは fence → このエンジンの lock の順に取る（lock を持ったまま世代を確かめない）
+    func handle(type: CGEventType, event: CGEvent, session: TapSessionToken = .always) -> Bool {
+        session.whileCurrent { handleCurrent(type: type, event: event) } ?? true
+    }
+
+    /// 今のタップの呼び出しとして処理する（handle の whileCurrent の中で呼ぶ）
+    private func handleCurrent(type: CGEventType, event: CGEvent) -> Bool {
         var notify: Double?? = nil
         defer { if let n = notify { onActiveChange?(n) } }
         switch type {
@@ -243,7 +270,7 @@ final class CursorSpeedEngine: @unchecked Sendable {
                 // 修飾キーなしの最初の押下だけ取り込む（⌥Space など修飾キー付き・押しっぱなしの繰り返しは通す）
                 let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
                 let capture = CursorKeyCapture.shouldCapture(keyCode: code, modifiers: mods, isRepeat: isRepeat, rules: rules, keyCapture: keyCapture)
-                switch captured.keyDown(code, enabled: capture, match: { code }) {
+                switch captured.keyDown(code, fromCurrentTap: true, enabled: capture, match: { code }) {
                 case .pass: return true
                 case .swallow: return false
                 case .captured:
@@ -252,7 +279,7 @@ final class CursorSpeedEngine: @unchecked Sendable {
                     return false
                 }
             } else {
-                switch captured.keyUp(code) {
+                switch captured.keyUp(code, fromCurrentTap: true) {
                 case .pass: return true
                 // 取りこぼしとして取り込みを解いた押下の、遅れて届いた本来の離脱（押下を通していないので止める。第2回レビュー 中4）
                 case .staleRelease: return false
@@ -295,7 +322,7 @@ final class CursorSpeedEngine: @unchecked Sendable {
             }
             let delta = CGVector(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: event.getDoubleValueField(.mouseEventDeltaY))
             // 手の動きは、イベントの位置ではなく今の本物のカーソル位置で測る（v0.5.1。イベントの位置・移動量には自分のワープが
-            // 混ざり、v0.5 では 2.0x が暴走・0.6x が止まった。docs/v0.5.1-report.md）。照会は共有メモリの読み出しで速い
+            // 混ざり、v0.5 では 2.0x が暴走・0.6x が止まった。v0.5.1 の実機の調査）。照会は共有メモリの読み出しで速い
             // （読めなければ、このイベントは調整せず測り直す。イベントの位置で代用するとワープが混ざる）
             guard let cursor = Self.currentCursor() else {
                 tracker.reset()
@@ -304,13 +331,16 @@ final class CursorSpeedEngine: @unchecked Sendable {
             }
             // ワープに失敗した押下の間は調整しない（画面のカーソルとアプリが受け取る位置をずらさない）
             let step = warpFailed ? nil : tracker.next(cursor: cursor, delta: delta, multiplier: rule.multiplier, displays: displays)
-            lock.unlock()
-            guard let step else { return true }
+            guard let step else {
+                lock.unlock()
+                return true
+            }
+            // カーソルを動かすところまでロックを持ったまま行う（状態と画面のカーソルをずらさない。ワープ・位置の照会はどちらも
+            // 短い）。タップを外すのとは、handle の whileCurrent で交差しない（v0.6.1 第6回レビュー 中1）
             if let place = step.warp {
                 // 先に画面上のカーソルを動かし（OS の設定は変えない）、成功したときだけイベントの位置を同じにする。
                 // 失敗したら元のイベントのまま返し、この押下の間は調整しない（v0.4 第2回レビュー 中5）
                 guard CGWarpMouseCursorPosition(place) == .success else {
-                    lock.lock()
                     warpFailed = true
                     tracker.reset()
                     lock.unlock()
@@ -320,19 +350,15 @@ final class CursorSpeedEngine: @unchecked Sendable {
                 // マウスとカーソルの結び付けを明示して抑制を解く（結び付けを外すことはしない。既定の状態のまま）
                 CGAssociateMouseAndMouseCursorPosition(1)
                 // 置いた後の本物の位置を読み直して、次の手の動きの基準にする（ワープの切り捨て・置いた直後の動きを含めて測る）
-                let actual = Self.currentCursor()
-                lock.lock()
-                tracker.placed(actual: actual)
-                lock.unlock()
+                tracker.placed(actual: Self.currentCursor())
             }
+            boostedEvents &+= 1
+            lock.unlock()
             event.location = step.location
             // アプリに渡す移動量は、前回アプリに渡した整数の位置からの差（整数のフィールド。小数を書くと ×0.6 で毎回 0 に
             // 切り捨てられ、移動量を使うアプリのドラッグが止まった。v0.5.1 第1回レビュー 中）
             event.setIntegerValueField(.mouseEventDeltaX, value: Int64(step.applied.dx))
             event.setIntegerValueField(.mouseEventDeltaY, value: Int64(step.applied.dy))
-            lock.lock()
-            boostedEvents &+= 1
-            lock.unlock()
             return true
         default:
             return true
